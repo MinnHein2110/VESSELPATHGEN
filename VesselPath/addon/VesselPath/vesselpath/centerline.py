@@ -32,6 +32,9 @@ def _rotation(axis, deg: float) -> np.ndarray:
 _GRID_TURN = _rotation((1.0, 2.0, 3.0), 9.0)
 
 
+_ISO_SLAB_VOXELS = 2e7   # voxels per slab in _isotropic_mask's filters (memory only; any value gives the same result)
+
+
 def _isotropic_mask(mask_img, iso: Optional[float]):
     """Resample a binary mask to cube-shaped voxels on a grid turned by 9 degrees (linear interpolation of the 0/1
     mask, threshold 0.5), preserving diagonal 26-connected links within each original vessel component.
@@ -66,32 +69,93 @@ def _isotropic_mask(mask_img, iso: Optional[float]):
     ra = sitk.GetArrayViewFromImage(r)
     m_hi = ra >= 50
     if n_orig > 0:
+        # Memory: the cube-voxel grid can hold hundreds of millions of voxels, so the 3x3x3 max/min filters below are
+        # worked out in slabs along the first axis (1 voxel of overlap, which is all a 3x3x3 filter needs) and only
+        # their yes/no results are kept; component ids use the smallest integer type that holds them. The rule and
+        # the result are exactly those of the whole-grid version.
         st26 = np.ones((3, 3, 3), dtype=bool)
-        lab_img = sitk.GetImageFromArray(orig_lab.astype(np.uint32))
+        id_t = np.uint16 if n_orig + 1 < 65535 else np.uint32
+        sitk_t = sitk.sitkUInt16 if id_t is np.uint16 else sitk.sitkUInt32
+        lab_img = sitk.GetImageFromArray(orig_lab.astype(id_t))
         lab_img.CopyInformation(mask_img)
-        iso_id = sitk.GetArrayFromImage(
-            sitk.Resample(lab_img, size, sitk.Transform(), sitk.sitkNearestNeighbor, origin_t, (iso, iso, iso),
-                          dir_t, 0, sitk.sitkUInt32)
-        )
-        imax = ndi.maximum_filter(iso_id, size=3)
-        imin = ndi.minimum_filter(np.where(iso_id > 0, iso_id, n_orig + 1), size=3)
-        if n_orig > 1:
-            sep_gap = (iso_id == 0) & (imax > 0) & (imin <= n_orig) & (imax != imin)
-            cross = (iso_id > 0) & (imin < iso_id)
-            m_hi = m_hi & (~sep_gap) & (~cross)
+        del orig_lab
+        iso_img = sitk.Resample(lab_img, size, sitk.Transform(), sitk.sitkNearestNeighbor, origin_t, (iso, iso, iso),
+                                dir_t, 0, sitk_t)
+        del lab_img
+        iso_id = sitk.GetArrayFromImage(iso_img)
+        del iso_img
+        nzs = iso_id.shape[0]
+        step = max(2, int(_ISO_SLAB_VOXELS // max(1, iso_id.shape[1] * iso_id.shape[2])))
+
+        def slab_minmax(a, z0, z1, empty_as):
+            """3x3x3 max and min of a[z0:z1] (zeros replaced by empty_as for the min), from a slab with overlap."""
+            lo_, hi_ = max(z0 - 1, 0), min(z1 + 1, nzs)
+            blk = a[lo_:hi_]
+            mx = ndi.maximum_filter(blk, size=3)[z0 - lo_:z0 - lo_ + (z1 - z0)]
+            b2 = blk.copy()
+            b2[b2 == 0] = empty_as
+            mn = ndi.minimum_filter(b2, size=3)[z0 - lo_:z0 - lo_ + (z1 - z0)]
+            return mx, mn
+
+        same_comp = np.zeros(iso_id.shape, bool)
+        for z0 in range(0, nzs, step):
+            z1 = min(z0 + step, nzs)
+            imax, imin = slab_minmax(iso_id, z0, z1, n_orig + 1)
+            ii = iso_id[z0:z1]
+            same_comp[z0:z1] = (imax > 0) & (imax == imin)
+            if n_orig > 1:
+                sep_gap = (ii == 0) & (imax > 0) & (imin <= n_orig) & (imax != imin)
+                cross = (ii > 0) & (imin < ii)
+                m_hi[z0:z1] &= ~sep_gap & ~cross
+            del imax, imin
         l_hi, nhi = ndi.label(m_hi, structure=st26)
-        if nhi > n_orig:
-            m_lo = (ra >= 18) & (iso_id > 0)
-            dmax = ndi.maximum_filter(l_hi, size=3)
-            dmin = ndi.minimum_filter(np.where(l_hi > 0, l_hi, nhi + 1), size=3)
-            same_comp = (imax > 0) & (imax == imin)
-            bridge_seed = m_lo & (dmax > 0) & (dmin <= nhi) & (dmax != dmin) & same_comp
+        if nhi <= n_orig:
+            del l_hi
+        else:
+            lab_t = np.uint16 if nhi + 1 < 65535 else np.uint32
+            l_hi = l_hi.astype(lab_t)
+            bridge_seed = np.zeros(m_hi.shape, bool)
+            for z0 in range(0, nzs, step):
+                z1 = min(z0 + step, nzs)
+                dmax, dmin = slab_minmax(l_hi, z0, z1, nhi + 1)
+                m_lo = (ra[z0:z1] >= 18) & (iso_id[z0:z1] > 0)
+                bridge_seed[z0:z1] = m_lo & (dmax > 0) & (dmin <= nhi) & (dmax != dmin) & same_comp[z0:z1]
+                del dmax, dmin, m_lo
             if bridge_seed.any():
-                bridge_zone = ndi.binary_dilation(bridge_seed, structure=st26, iterations=2) & m_lo & same_comp
-                m_hi = m_hi | bridge_zone
+                # the 2-step dilation only reaches 2 voxels: work in the box around the seeds (+3)
+                zz_, yy_, xx_ = np.nonzero(bridge_seed)
+                bx = tuple(slice(max(int(v.min()) - 3, 0), int(v.max()) + 4) for v in (zz_, yy_, xx_))
+                m_lo_b = (ra[bx] >= 18) & (iso_id[bx] > 0)
+                bridge_zone = ndi.binary_dilation(bridge_seed[bx], structure=st26, iterations=2) & m_lo_b & same_comp[bx]
+                m_hi[bx] |= bridge_zone
+            del l_hi, bridge_seed
+        del iso_id, same_comp
     out_img = sitk.GetImageFromArray(m_hi.astype(np.uint8))
     out_img.CopyInformation(r)
     return out_img, iso
+
+
+class _WallDistance:
+    """Distance (mm) from vessel voxels to the nearest non-vessel voxel: exactly ndi.distance_transform_edt(m) * iso,
+    but computed only at the points asked for (the centreline voxels).
+
+    Why: a full distance map needs about 12 bytes per voxel of the cube-voxel grid (8 for the distances, more for the
+    work arrays); on large scans that grid has hundreds of millions of voxels and ran out of memory.
+    Why it is exact: the nearest non-vessel voxel of any vessel voxel always has a vessel voxel as a 6-neighbour (a
+    non-vessel voxel without one could step one voxel towards the point and get closer), so the nearest of these
+    'shell' voxels, found with a k-d tree, gives the same distance."""
+
+    def __init__(self, m, iso):
+        from scipy import ndimage as ndi
+        from scipy.spatial import cKDTree
+        shell = ndi.binary_dilation(m) & ~m               # 6-connected dilation
+        self.tree = cKDTree(np.argwhere(shell))
+        self.iso = float(iso)
+
+    def __getitem__(self, idx):
+        q = np.stack([np.asarray(i, np.float64) for i in idx], axis=-1)
+        d, _ = self.tree.query(q.reshape(-1, 3), workers=-1)
+        return (d * self.iso).reshape(q.shape[:-1])
 
 
 def build_graph(mask_img, surface=None, iso_spacing: Optional[float] = None, min_protrusion_vox: float = 2.0,
@@ -121,7 +185,7 @@ def build_graph(mask_img, surface=None, iso_spacing: Optional[float] = None, min
     sk = skeletonize(m)
     sk = sk.astype(bool)
     say("measuring distances to the vessel wall")
-    edt = ndi.distance_transform_edt(m) * iso
+    edt = _WallDistance(m, iso)
 
     D = np.array(iso_img.GetDirection()).reshape(3, 3)
     O = np.array(iso_img.GetOrigin())
@@ -511,6 +575,68 @@ def centre_centrelines(g: VesselGraph, depth: "_SurfaceDepth", iso: float, step:
         e.pts, e.radius = _resample(P2, step, r_est)
 
 
+_SLICE_CELL_DIV = 24.0  # slice radius / cell size in _SliceCells (speed only; any value gives the same result)
+
+
+class _SliceCells:
+    """Surface sample points sorted into cube-shaped grid cells, to find the points of a thin slice (a disc across a
+    vessel) without visiting every point of the ball around it.  disc() returns, sorted by index, every point whose cell
+    the slice touches: always all points of the slice (|along| < half_thickness, across < radius), plus some nearby
+    ones, which the caller removes with its own exact test.  Several cell sizes are kept, so a wide vessel's slice is
+    covered with a few thousand cells and a narrow one's with a few dozen."""
+
+    def __init__(self, S, half_thickness: float):
+        self.S = S
+        self.h = float(half_thickness)
+        self.base = max(1.0, 2.5 * self.h)            # cell size >= 2.5 x half-thickness (see disc)
+        self.min_reach = 4.0 * self.base               # smaller balls are cheap: searched directly
+        self.levels = {}
+        d = np.arange(-1, 2)
+        self._nb = np.stack(np.meshgrid(d, d, d, indexing="ij"), -1).reshape(-1, 3)
+
+    def _level(self, c):
+        lv = self.levels.get(c)
+        if lv is None:
+            o = self.S.min(0) - c
+            ijk = np.floor((self.S - o) / c).astype(np.int64)
+            dims = ijk.max(0) + 3
+            key = (ijk[:, 0] * dims[1] + ijk[:, 1]) * dims[2] + ijk[:, 2]
+            order = np.argsort(key, kind="stable")    # within a cell the points stay in index order
+            ukey, start, count = np.unique(key[order], return_index=True, return_counts=True)
+            nb = (self._nb[:, 0] * dims[1] + self._nb[:, 1]) * dims[2] + self._nb[:, 2]
+            lv = self.levels[c] = (o, dims, order.astype(np.int64), ukey, start, count, nb)
+        return lv
+
+    def disc(self, p, U, V, radius: float, half_thickness: float):
+        # Cell size about radius/_SLICE_CELL_DIV (at least base).  The disc is sampled on a square grid in its plane, spacing sp,
+        # with sp^2/2 + h^2 <= (0.9 c)^2: every point of the slice is then within 0.9 c of a sample in each
+        # coordinate, so its cell is one of the 27 cells around that sample's cell.
+        c = self.base
+        while c * 2.0 <= radius / _SLICE_CELL_DIV:
+            c *= 2.0
+        h = max(float(half_thickness), self.h)
+        sp = float(np.sqrt(2.0 * ((0.9 * c) ** 2 - h * h)))
+        o, dims, order, ukey, start, count, nb = self._level(c)
+        m = int(np.ceil(radius / sp)) + 1
+        g1 = np.arange(-m, m + 1) * sp
+        a, b = np.meshgrid(g1, g1, indexing="ij")
+        a, b = a.ravel(), b.ravel()
+        ok = a * a + b * b <= (radius + sp) ** 2
+        G = p + a[ok, None] * U + b[ok, None] * V
+        ijk = np.floor((G - o) / c).astype(np.int64)
+        key = np.unique((ijk[:, 0] * dims[1] + ijk[:, 1]) * dims[2] + ijk[:, 2])
+        key = np.unique((key[:, None] + nb[None, :]).ravel())
+        pos = np.searchsorted(ukey, key)
+        pos[pos >= len(ukey)] = 0
+        hit = pos[ukey[pos] == key]
+        st, ct = start[hit], count[hit]
+        tot = int(ct.sum())
+        if tot == 0:
+            return np.zeros(0, np.int64)
+        rep = np.repeat(st - np.concatenate([[0], np.cumsum(ct)[:-1]]), ct) + np.arange(tot)
+        return np.sort(order[rep])
+
+
 def set_radius_from_surface(g: VesselGraph, surface, iso: float = 0.5, max_shift_vox: float = 0.75,
                             step: Optional[float] = None):
     """Centre the centrelines (see centre_centrelines), then measure at every point:
@@ -533,6 +659,7 @@ def set_radius_from_surface(g: VesselGraph, surface, iso: float = 0.5, max_shift
     tree, S = depth.tree, depth.S
     slab = max(0.5 * iso, 0.3)
     nsec = 24
+    cells = _SliceCells(S, slab)
     n_out = n_all = 0
     for e in g.edges.values():
         n = len(e.pts)
@@ -553,18 +680,37 @@ def set_radius_from_surface(g: VesselGraph, surface, iso: float = 0.5, max_shift
         for i in range(n):
             if i % 200 == 0:
                 heartbeat.tick()
-            X = S[tree.query_ball_point(e.pts[i], reach[i], return_sorted=True)] - e.pts[i]
-            ax = X @ T[i]
-            X = X[np.abs(ax) < slab]
-            if len(X) < 6:
-                req[i], cov[i] = rmis[i], 0.0
-                continue
-            u = X @ U[i]
-            v = X @ V[i]
-            rho = np.hypot(u, v)
-            k = np.floor((np.arctan2(v, u) + np.pi) / (2 * np.pi) * nsec).astype(int) % nsec
-            keep = rho < 2.5 * rmis[i] + 1.5 * iso        # flattened sections up to ~2.5:1 are still measured
-            k, rho = k[keep], rho[keep]
+            r_keep = 2.5 * rmis[i] + 1.5 * iso
+            u = None
+            if reach[i] >= cells.min_reach and slab * slab + r_keep * r_keep < 0.999 * reach[i] * reach[i]:
+                # Fast path (same result): only the points of the thin slice across the vessel are used below, and
+                # all of them lie inside the search ball; so take the surface points of the grid cells that the
+                # slice passes through instead of every point in the ball (in the aorta ~50x fewer)
+                X = S[cells.disc(e.pts[i], U[i], V[i], r_keep, slab)] - e.pts[i]
+                ax = X @ T[i]
+                X = X[np.abs(ax) < slab]
+                u = X @ U[i]
+                v = X @ V[i]
+                rho = np.hypot(u, v)
+                keep = rho < r_keep
+                if int(keep.sum()) >= 6:
+                    u, v, rho = u[keep], v[keep], rho[keep]
+                    k = np.floor((np.arctan2(v, u) + np.pi) / (2 * np.pi) * nsec).astype(int) % nsec
+                else:
+                    u = None                              # too few points in the slice: use the full search below
+            if u is None:
+                X = S[tree.query_ball_point(e.pts[i], reach[i], return_sorted=True)] - e.pts[i]
+                ax = X @ T[i]
+                X = X[np.abs(ax) < slab]
+                if len(X) < 6:
+                    req[i], cov[i] = rmis[i], 0.0
+                    continue
+                u = X @ U[i]
+                v = X @ V[i]
+                rho = np.hypot(u, v)
+                k = np.floor((np.arctan2(v, u) + np.pi) / (2 * np.pi) * nsec).astype(int) % nsec
+                keep = rho < r_keep                       # flattened sections up to ~2.5:1 are still measured
+                k, rho = k[keep], rho[keep]
             if not len(rho):
                 req[i], cov[i] = rmis[i], 0.0
                 continue

@@ -9,6 +9,7 @@ HOW TO RUN
   - A case that crashes or runs out of memory is written down as "failed" and the test moves on.
     To try the failed ones again later:  "RUN ACCURACY TEST.bat" --retry-failed
   - To run only some cases:  "RUN ACCURACY TEST.bat" --only D18 K9
+  - Big scans that ran out of memory: double-click "RETRY BIG CASES.bat" (see BIG SCANS below)
 
 WHAT IT DOES FOR EACH CASE
   1. Reads the scan and the expert outline (both files are only read, never changed).
@@ -52,6 +53,25 @@ WHAT THE NUMBERS MEAN
                    so a +5% radius error is roughly +10% flow share.
   before blur correction   the same wall numbers without blur correction, to show what the correction does
   watertight / crossing triangle pairs   whether the 3D model would go straight into a CFD mesher
+
+BIG SCANS (over 60 million voxels) - "RETRY BIG CASES.bat"
+  Big scans ran out of memory on a 16 GB laptop with a 4 GB graphics card, so they run in big-scan mode:
+  1. Body crop: the scan (and the outline) are cropped to the patient's body + 10 mm. Only air and the scanner
+     table are left out; no value is changed. Check: the report counts vessel voxels on the cut sides (should be 0).
+  2. AI in 3 chunks: TotalSegmentator cuts the scan head-to-foot into 3 overlapping parts (30 mm overlap) and joins
+     them. Seam repair: around each of the 2 joins, a slab of the scan (join +-100 mm) is run through the AI again
+     with the join in its middle, and its labels replace the chunked ones within +-30 mm of the join.
+     Check: the report says how many labels the repair changed, and compares accuracy within +-30 mm of the joins
+     with accuracy in the rest of the same scan.
+  3. The AI runs in its own process, so running out of graphics memory there can no longer crash the case; if the
+     full-resolution AI fails it retries in fast mode, as the app does.
+  4. VesselPath's network step uses far less memory (no full distance map; the resampling to cube-shaped voxels
+     works in slabs) and measures radii much faster (it looks only at the thin slice across each vessel instead
+     of every surface point in a ball around it). Same numbers to the last digit. This is VesselPath itself, so
+     every case and the app benefit, not just the big ones.
+  Direct seam check: before retrying, "RETRY BIG CASES.bat" runs the 3 longest finished cases again in big-scan
+  mode and compares with their normal run (AI labels, VesselPath's vessel mask, accuracy scores).
+  Report: AVT_results_seamcheck\SEAM_CHECK_REPORT.txt
 
 LIMITS OF THIS TEST
   - The expert outlines were made semi-automatically on voxels; differences under about 0.5 mm cannot be judged.

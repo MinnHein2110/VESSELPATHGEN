@@ -131,3 +131,19 @@ UPDATE 2026-12-10: memory and speed fix in the network step
   - Results are identical (largest difference 0.0 on the test phantoms;
     self-test 35/35).
   - Backup of the previous file: addon\VesselPath\backup_before_2026-12-10_memory_fix
+
+UPDATE 2026-12-11 - big scans: much less memory, much faster network step
+  - Turning the vessel mask into cube-shaped voxels (the start of the network
+    step) now works in slabs and keeps only small arrays. On a large abdominal
+    scan (1.3 litres of vessels) this part needed over 6 GB; now 2.2 GB.
+  - The distance to the vessel wall is worked out only at the centreline
+    points that need it, not for every voxel of the scan (same values).
+  - Measuring each vessel's radius against the 3D surface now looks only at
+    the surface points in the thin slice across the vessel (found through a
+    grid of cells) instead of every surface point in a big ball around each
+    centreline point. On that same scan this step took 108 minutes; in our
+    test the new code needed 17 minutes on a 2-core machine.
+  - Results are identical to the last digit: test phantoms (radii, wall
+    coverage, centreline points), 161 vessels of the real scan compared with
+    the old code (largest difference 0.0), self-test 35/35.
+  - Backup of the previous files: addon\VesselPath\backup_before_2026-12-11_bigscan

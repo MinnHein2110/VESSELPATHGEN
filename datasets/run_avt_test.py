@@ -159,6 +159,16 @@ def make_summary(cases, res_dir):
                    "model_largest_piece_share": _g(R, "model_checks", "largest_piece_share_of_volume"),
                    "hu_offset_removed": _g(R, "scan", "hu_offset_removed"),
                    "ai_quality": _g(R, "ai", "quality") if _g(R, "ai", "used") else "off",
+                   "big_mode": bool(_g(R, "scan", "big_scan_mode")),
+                   "body_crop_kept": _g(R, "scan", "body_crop", "kept_share"),
+                   "crop_cut_vessel_voxels": _g(R, "scan", "body_crop", "vessel_voxels_on_cut_sides"),
+                   "seam_vessel_labels_changed_max": (max([j.get("vessel_voxels_changed_share", 0) for j in
+                                                         (_g(R, "seam_check", "repair", "per_join") or [])] or [None])
+                                                    if _g(R, "seam_check") else None),
+                   "found_near_joins": _g(R, "seam_check", "inside_zones", "found_share"),
+                   "found_elsewhere": _g(R, "seam_check", "outside_zones", "found_share"),
+                   "wall_near_joins_mm": _g(R, "wall_final", "seam_zone_sideways", "median_mm"),
+                   "wall_elsewhere_mm": _g(R, "wall_final", "outside_seam_zone_sideways", "median_mm"),
                    "minutes": _g(R, "time_min", "total"), "peak_memory_gb": R.get("peak_memory_gb")}
             rows.append(row)
         elif os.path.exists(fj):
@@ -243,6 +253,20 @@ def make_summary(cases, res_dir):
         wt = sum(1 for r in rows if r["watertight"])
         add("CFD-READY MODEL: watertight in %d of %d cases; crossing triangle pairs median %s (max %s)"
             % (wt, len(rows), _med([r["crossing_pairs"] for r in rows]), _rng([r["crossing_pairs"] for r in rows])[1]))
+        big = [r for r in rows if r.get("big_mode")]
+        if big:
+            add("BIG-SCAN MODE (%d cases: body crop + AI in 3 chunks with repaired joins)" % len(big))
+            add("   %-10s %6s %8s %10s %12s %12s %12s %12s" % ("case", "kept", "cutVes", "seamAIchg", "found@join",
+                                                              "found else", "wall@join", "wall else"))
+            for r in big:
+                add("   %-10s %6s %8s %10s %12s %12s %12s %12s" % (
+                    r["case"][:10], pc(r["body_crop_kept"]), r["crop_cut_vessel_voxels"],
+                    "-" if r["seam_vessel_labels_changed_max"] is None else "%.2f%%" % (100 * r["seam_vessel_labels_changed_max"]),
+                    pc(r["found_near_joins"]), pc(r["found_elsewhere"]), mmv(r["wall_near_joins_mm"]),
+                    mmv(r["wall_elsewhere_mm"])))
+            add("   seamAIchg = share of vessel-labelled voxels the join repair changed; cutVes = vessel voxels on the")
+            add("   crop's cut sides (0 = nothing cut). Direct check on finished cases: AVT_results_seamcheck\\SEAM_CHECK_REPORT.txt")
+            add("")
         add("TIME: median %.1f min per case (max %.1f); peak memory median %s GB (max %s)"
             % (_med([r["minutes"] for r in rows]), _rng([r["minutes"] for r in rows])[1],
                _med([r["peak_memory_gb"] for r in rows]), _rng([r["peak_memory_gb"] for r in rows])[1]))
@@ -250,7 +274,7 @@ def make_summary(cases, res_dir):
         add("PER CASE")
         add("%-9s %-10s %5s %6s %6s %6s %6s %7s %8s %8s %8s %6s %6s %6s %5s" % (
             "group", "case", "slice", "found", "dice", "dArt", "missed", "xOther", "wall", "w<1mm", "noBlur", "water",
-            "cross", "AI", "min"))
+            "cross", "AI", "min") + "  big")
         for r in rows:
             add("%-9s %-10s %5.1f %6s %6.3f %6s %6s %7.1f %8s %8s %8s %6s %6s %6s %5.0f" % (
                 r["group"], r["case"][:10], r["slice_mm"], pc(r["found_share"]), r["dice"],
@@ -258,7 +282,7 @@ def make_summary(cases, res_dir):
                 r["extra_other_ml"] if r.get("extra_other_ml") is not None else r["extra_near_tree_ml"],
                 mmv(r["wall_median_mm"]), pc(r["wall_within_1mm"]),
                 mmv(r["wall_before_blur_median_mm"]), "yes" if r["watertight"] else "NO", r["crossing_pairs"],
-                r["ai_quality"], r["minutes"] or 0))
+                r["ai_quality"], r["minutes"] or 0) + ("  yes" if r.get("big_mode") else ""))
     if failed:
         add("")
         add("FAILED CASES")
