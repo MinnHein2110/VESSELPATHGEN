@@ -1,0 +1,24 @@
+# Installed or downloaded by SETUP.bat - never commit
+VesselPath/Slicer/
+VesselPath/models/
+VesselPath/setup/tmp/
+VesselPath/setup/cache/
+VesselPath/setup/logs/
+VesselPath/setup/*.exe
+# Patient scans and outputs - never commit
+VesselPath/scans/
+VesselPath/output/
+datasets/AVT/
+datasets/AVT_results/
+*.nrrd
+*.nii
+*.nii.gz
+*.dcm
+*.mha
+*.stl
+*.vtp
+# Local backups and tool output
+**/backup_before_*/
+**/graphify-out/
+__pycache__/
+*.pyc

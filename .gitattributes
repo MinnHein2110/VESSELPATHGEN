@@ -1,0 +1,4 @@
+# Windows batch files and the text guides must keep CRLF line endings
+*.bat -text
+*.txt -text
+*.png binary
