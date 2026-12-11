@@ -65,6 +65,13 @@ def scan_check(img, modality: Optional[str] = None, series=None, label_arr: Opti
         if abs(getattr(series, "gantry_tilt", 0.0)) > 0.01:
             rep["verdict_reasons"].append(f"gantry tilt {series.gantry_tilt:.1f} deg")
 
+    if modality == "CT":
+        from .segment import ct_values_look_shifted
+        shifted, fat_true, fat_shifted = ct_values_look_shifted(arr)
+        if shifted:
+            add("CT numbers", "look shifted by +1024 (not true Hounsfield units)",
+                f"fat-range voxels: {100 * fat_shifted:.1f}% near +920, {100 * fat_true:.1f}% near -100 (fat is about -100 HU)")
+            rep["verdict_reasons"].append("CT numbers look shifted by +1024: load the scan in true Hounsfield units")
     contrast = None
     if modality == "CT" and label_arr is not None and class_map:
         inv = {v: k for k, v in class_map.items()}
@@ -105,6 +112,6 @@ def scan_check(img, modality: Optional[str] = None, series=None, label_arr: Opti
         rep["verdict_reasons"].append(f"thick slices/voxels ({vmax:.1f} mm): small vessels and accurate diameters not possible")
     elif vmax > 1.0:
         rep["verdict_reasons"].append(f"voxels up to {vmax:.2f} mm: vessels under ~{detect:.1f} mm are missed")
-    bad = any(("no contrast" in r) or ("thick" in r) for r in rep["verdict_reasons"])
+    bad = any(("no contrast" in r) or ("thick" in r) or ("shifted" in r) for r in rep["verdict_reasons"])
     rep["verdict"] = "not suitable" if bad else ("usable with limits" if rep["verdict_reasons"] else "good")
     return rep

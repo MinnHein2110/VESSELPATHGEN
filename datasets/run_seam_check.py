@@ -1,4 +1,4 @@
-"""Seam check: how much does big-scan mode (body crop + AI in 3 chunks with the joins repaired) change the result?
+"""Seam check: how much does big-scan mode (body crop + AI cut into pieces with wide overlap) change the result?
 
 Takes finished AVT cases that ran the normal way (whole scan, AI in one piece), runs them again in big-scan mode,
 and compares the two runs:
@@ -113,7 +113,7 @@ def compare(orig_dir, new_dir):
     out["accuracy_change"] = {k: (None if a_o[k] is None or a_n[k] is None else round(a_n[k] - a_o[k], 4)) for k in a_o}
     out["ai_quality"] = {"original": Ro["ai"].get("quality"), "big_mode": Rn["ai"].get("quality"),
                          "big_mode_chunks": Rn["ai"].get("chunks")}
-    out["seam_repair"] = (Rn.get("seam_check") or {}).get("repair")
+    out["seam_pieces"] = (Rn.get("seam_check") or {}).get("pieces")
     return out
 
 
@@ -140,8 +140,8 @@ def write_report(out_root, comps):
     add = L.append
     add("SEAM CHECK - does big-scan mode change VesselPath's result?")
     add("=" * 96)
-    add("Finished cases were run again in big-scan mode (body crop + AI in 3 chunks, joins re-labelled from a slab")
-    add("centred on each join) and compared with their normal run (whole scan, AI in one piece).")
+    add("Finished cases were run again in big-scan mode (body crop + AI in at least 3 pieces, each seeing 80 mm of")
+    add("extra scan above and below the part it keeps) and compared with their normal run (whole scan, AI in one piece).")
     add("Updated %s. Cases compared: %d" % (time.strftime("%Y-%m-%d %H:%M"), len(comps)))
     add("")
 
@@ -246,7 +246,7 @@ def main():
         print("\n[%s] %s: running again in big-scan mode ..." % (time.strftime("%H:%M"), case), flush=True)
         with open(os.path.join(out, "run_log.txt"), "w", encoding="utf-8") as log:
             p = subprocess.Popen([a.python, os.path.join(HERE, "avt_case.py"), R["scan_file"], R["outline_file"], out,
-                                  "--engine", a.engine, "--ai", "normal", "--big-mode", "on"],
+                                  "--engine", a.engine, "--ai", "normal", "--big-mode", "on", "--min-chunks", "3"],
                                  stdout=log, stderr=subprocess.STDOUT, start_new_session=(os.name != "nt"))
             try:
                 p.wait(timeout=a.max_hours_per_case * 3600)

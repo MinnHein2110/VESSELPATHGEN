@@ -25,6 +25,77 @@ from typing import Callable, Dict, List, Optional, Sequence
 import numpy as np
 
 
+class ScanNotSuitable(ValueError):
+    """The scan cannot show the blood channel of the vessels (for example no contrast in the blood, or CT numbers
+    that are not in Hounsfield units). The message says why in plain words and what to do."""
+
+
+NO_CONTRAST_HU = 40.0           # blood less than this much brighter than tissue on CT: no contrast in the blood
+MAX_PLAUSIBLE_VESSEL_ML = 4000.0  # all vessels of an adult body hold about 5 L of blood, mostly in small vessels
+
+
+def ct_values_look_shifted(arr: np.ndarray):
+    """True when CT values look stored as HU + 1024 (fat near +920 instead of -100). Fat is in almost every body
+    scan; true-HU scans have hardly any voxels near +920 (only bone or contrast), shifted ones none near -100."""
+    s = np.asarray(arr[::2, ::5, ::5], np.float32)
+    fat_true = float(np.mean((s >= -150) & (s <= -50)))
+    fat_shifted = float(np.mean((s >= 874) & (s <= 974)))
+    return (fat_shifted > 0.01 and fat_shifted > 3.0 * fat_true), fat_true, fat_shifted
+
+
+SHIFTED_MESSAGE = (
+    "This scan's CT numbers look shifted by +1024: fat reads about +920 instead of about -100 HU (air about "
+    "0 instead of -1000). VesselPath stopped instead of guessing, because bone, fat and blood would all be "
+    "misjudged. Load the scan so that it shows true Hounsfield units (DICOM files do this automatically; "
+    "for an NRRD or NIfTI file, subtract 1024 from its values), then find the vessels again.")
+
+
+def no_contrast_message(blood: float, tissue: float) -> str:
+    return (f"The blood is only {blood - tissue:.0f} HU brighter than the tissue around it (blood {blood:.0f} HU, "
+            f"tissue {tissue:.0f} HU). This looks like a CT without contrast dye in the blood. VesselPath finds the "
+            "blood channel by its brightness, so on this scan the blood cannot be told apart from the vessel wall, a "
+            "clot or the tissue around it, and any model would be guesswork. Please use a CT angiography (contrast) "
+            "scan, or an MR angiography scan.")
+
+
+def precheck_scan(img, seeds: Optional[List[Sequence[float]]], modality: str = "CT", box_mm: float = 40.0):
+    """Quick check BEFORE the slow AI step, with the same rules as segment_vessels: are the CT numbers shifted, and
+    is there contrast dye in the blood at the clicked point(s)?  Raises ScanNotSuitable; otherwise returns a dict
+    with what was measured (empty when there is no click to measure at).  Only a box around the clicks is read, so
+    it is quick and small even on a whole-body scan.  The full check runs again when the vessels are found."""
+    import SimpleITK as sitk
+
+    out: Dict[str, float] = {}
+    if modality != "CT":
+        return out
+    shifted, ft, fs = ct_values_look_shifted(sitk.GetArrayViewFromImage(img))
+    out.update(fat_share_true=ft, fat_share_shifted=fs)
+    if shifted:
+        raise ScanNotSuitable(SHIFTED_MESSAGE)
+    if not seeds:
+        return out
+    size = np.array(img.GetSize())
+    idx = np.array([img.TransformPhysicalPointToContinuousIndex([float(v) for v in s]) for s in seeds])
+    inside = np.all((idx >= 0) & (idx <= size - 1), axis=1)
+    if not inside.any():
+        return out
+    idx = idx[inside]
+    r = np.ceil(box_mm / np.array(img.GetSpacing())).astype(int)
+    lo = np.maximum(np.floor(idx.min(0)).astype(int) - r, 0)
+    hi = np.minimum(np.ceil(idx.max(0)).astype(int) + r + 1, size)
+    if np.prod(hi - lo) > 64e6:                      # clicks far apart: the first one is enough
+        lo = np.maximum(np.floor(idx[0]).astype(int) - r, 0)
+        hi = np.minimum(np.ceil(idx[0]).astype(int) + r + 1, size)
+    sub = sitk.RegionOfInterest(img, [int(v) for v in hi - lo], [int(v) for v in lo])
+    arr = sitk.GetArrayFromImage(sub).astype(np.float32)
+    pts = [list(s) for s, ok in zip(seeds, inside) if ok]
+    blood, _bsd, tissue, sources = estimate_intensities(sub, arr, pts, None, modality, None)
+    out.update(blood=blood, tissue=tissue)
+    if blood - tissue < NO_CONTRAST_HU and not sources.get("blood_warning"):
+        raise ScanNotSuitable(no_contrast_message(blood, tissue))
+    return out
+
+
 @dataclass
 class SegmentationResult:
     mask: "object"                      # SimpleITK uint8 image, 1 = lumen
@@ -44,6 +115,8 @@ class SegmentationResult:
     faint_traced: List[Dict] = field(default_factory=list)   # faint vessel continuations added (see FAINT_RULE)
     wall_avoid_mask: "object" = None   # SimpleITK uint8: bone + calcium - walls are never pushed into it
     faint_voxels_lps: Optional[np.ndarray] = None   # (n, 3) centres of the voxels added by faint tracing
+    edge_zones: "object" = None        # SimpleITK uint8: where the dye is fainter, zone k uses edge_zone_thresholds[k]
+    edge_zone_thresholds: Dict[int, float] = field(default_factory=dict)
 
 
 def _robust(vals: np.ndarray):
@@ -415,6 +488,7 @@ def find_calcium(img, arr: np.ndarray, mask: np.ndarray, blood: float, blood_sd:
                           "lumen_voxels_reassigned": int((core & m[sl2]).sum()),
                           "kind": "very bright - possibly metal (stent, clip, coil)" if pk >= 2500 else "calcium"})
     calc[box] = c_box
+    del lab, cand, near                     # box-sized arrays not needed below
     new = mask.copy()
     trimmed = 0
     if remove and c_box.any():
@@ -436,6 +510,8 @@ def find_calcium(img, arr: np.ndarray, mask: np.ndarray, blood: float, blood_sd:
                 far = ndi.distance_transform_edt(~c_box[bsl], sampling=sp) > 3.0   # > 3 mm from the calcium
                 if not _severs(mb[bsl] & ~drop[bsl], patch, min_piece_voxels, far):
                     drop[bsl] |= patch          # decided patch by patch: one risky patch no longer blocks the rest
+            del plab
+        del nearc, opened, cand_drop
         mb &= ~drop
         trimmed = int(drop.sum())
         fl, fn = ndi.label(mb, structure=np.ones((3, 3, 3)))
@@ -503,8 +579,11 @@ def _cut_artery_vein_bridges(mask: np.ndarray, arr: np.ndarray, sp: np.ndarray, 
         edt = ndi.distance_transform_edt(np.pad(comp, 1), sampling=sp)[1:-1, 1:-1, 1:-1]
         a_loc = arr[sl]
         w = np.clip((a_loc - 0.8 * thr_ref) / max(abs(thr_ref), 1e-3), 0.1, 2.0)
-        ws = watershed(-(edt * w), markers, mask=comp)
+        elev = edt * w                      # the same numbers as -(edt * w), with one box-sized copy fewer
         del w
+        np.negative(elev, out=elev)
+        ws = watershed(elev, markers, mask=comp)
+        del elev, markers
         w1, w2 = (ws == 1), (ws == 2)
         seam = w2 & ndi.binary_dilation(w1, structure=st26)      # vein-side layer touching the artery side
         if not seam.any():
@@ -666,6 +745,83 @@ def _trace_faint(arr, V, strong, excl, organs, veins, sp, img, tissue: float, co
     return out, kept, int(out.sum() - strong.sum())
 
 
+FADING_RULE = ("Where the contrast dye is fainter in part of the main arteries (for example the leg or neck arteries "
+               "when the scan ran ahead of the dye), the wall there is put half-way between THAT part's own blood "
+               "brightness and the tissue - the same half-way rule as everywhere else, with the local blood. Blood "
+               "is measured deep inside the AI-labelled main arteries (at least 1.5 mm in from their edge) in 15 mm "
+               "thick slabs along the body, as the upper quarter of the brightness there (so that clot inside the AI "
+               "label does not pull it down); the local edge is used only where that blood is clearly fainter (at "
+               "least 15% of the blood-tissue difference) and only within 2 mm of those AI-labelled arteries, never "
+               "in bone, AI-labelled organs or veins. Parts whose blood is less than 40 HU brighter than the tissue "
+               "(CT) are left as they are: there the dye is too faint to place a wall.")
+
+
+def _fading_zones(arr, sp, art, excl, organs, veins, tissue: float, blood: float, thr: float, contrast: float,
+                  min_contrast: float, slab_mm: float = 15.0, max_zones: int = 250):
+    """Zones of the main arteries where the dye is fainter (see FADING_RULE).
+    Returns (zones uint8 array or None, {zone: edge threshold}, list of plain records)."""
+    from scipy import ndimage as ndi
+
+    zz, yy, xx = np.nonzero(art)
+    if zz.size == 0:
+        return None, {}, []
+    pad = np.ceil(3.0 / sp).astype(int) + 1
+    lo = np.maximum([zz.min(), yy.min(), xx.min()] - pad, 0)
+    hi = np.minimum([zz.max(), yy.max(), xx.max()] + pad + 1, arr.shape)
+    del zz, yy, xx
+    box = tuple(slice(int(lo[i]), int(hi[i])) for i in range(3))
+    A = art[box]
+    C = ndi.binary_erosion(A, structure=_ball(1.5 / sp))
+    ab = arr[box]
+    zones = np.zeros(A.shape, np.uint8)
+    table: Dict[int, float] = {}
+    recs: List[Dict] = []
+    grow = _ball(2.0 / sp)
+    st26 = np.ones((3, 3, 3), bool)
+    step = max(1, int(round(slab_mm / sp[0])))
+    for z0 in range(0, A.shape[0], step):
+        z1 = min(z0 + step, A.shape[0])
+        cs = C[z0:z1]
+        if int(cs.sum()) < 20:
+            continue
+        al, _ = ndi.label(A[z0:z1], structure=st26)
+        cl, cn = ndi.label(cs, structure=st26)
+        a_s = ab[z0:z1]
+        for i in range(1, cn + 1):
+            comp = cl == i
+            if int(comp.sum()) < 20:
+                continue
+            local = float(np.percentile(a_s[comp], 75))    # upper quarter: clot inside the label does not pull it down
+            if local > blood - 0.15 * contrast:
+                continue                                       # not clearly fainter: the main edge applies
+            z_mid = int(lo[0]) + (z0 + z1) // 2
+            if local - tissue < min_contrast:
+                recs.append({"slice": z_mid, "blood": round(local, 1), "used": False,
+                             "why": "hardly brighter than tissue: dye too faint, or clot"})
+                continue
+            if len(table) >= max_zones:
+                break
+            t = tissue + 0.5 * (local - tissue)
+            ids = np.unique(al[comp])
+            reg = np.isin(al, ids[ids > 0])
+            reg = ndi.binary_dilation(reg, structure=grow)
+            reg &= ~excl[box][z0:z1]
+            if organs is not None:
+                reg &= ~organs[box][z0:z1]
+            if veins is not None:
+                reg &= ~veins[box][z0:z1]
+            k = len(table) + 1
+            zs = zones[z0:z1]
+            zs[reg & (zs == 0)] = k
+            table[k] = float(t)
+            recs.append({"slice": z_mid, "blood": round(local, 1), "edge": round(t, 1), "used": True})
+    if not table:
+        return None, {}, recs
+    full = np.zeros(arr.shape, np.uint8)
+    full[box] = zones
+    return full, table, recs
+
+
 def segment_vessels(img, modality: str = "CT", seeds: Optional[List[Sequence[float]]] = None,
                     masks: Optional[Dict[str, Optional[np.ndarray]]] = None, detail: str = "max",
                     keep: str = "connected", min_component_voxels: int = 20, use_bone_heuristic: bool = True,
@@ -697,12 +853,19 @@ def segment_vessels(img, modality: str = "CT", seeds: Optional[List[Sequence[flo
     arr = sitk.GetArrayFromImage(img).astype(np.float32)
     sp = np.array(img.GetSpacing())[::-1]
     warnings: List[str] = []
+    if modality == "CT":
+        shifted, _ft, _fs = ct_values_look_shifted(arr)
+        if shifted:
+            raise ScanNotSuitable(SHIFTED_MESSAGE)
 
     say("measuring blood and tissue brightness")
     blood, bsd, tissue, sources = estimate_intensities(img, arr, seeds, masks.get("blood"), modality, masks.get("tissue"))
     if sources.get("blood_warning"):
         warnings.append(sources["blood_warning"])
     contrast = blood - tissue
+    # (not when blood could only be measured in a lone thin vessel: blur makes it look darker than its blood)
+    if modality == "CT" and contrast < NO_CONTRAST_HU and not sources.get("blood_warning"):
+        raise ScanNotSuitable(no_contrast_message(blood, tissue))
     if modality == "CT" and contrast < 100:
         warnings.append(f"Blood is only {contrast:.0f} HU brighter than tissue. This does not look like a contrast "
                         "(angiography) scan; vessel edges will be unreliable.")
@@ -751,6 +914,37 @@ def segment_vessels(img, modality: str = "CT", seeds: Optional[List[Sequence[flo
         sources["organs"] = (f"inside organs whose tissue lights up (kidneys, spleen, liver, bowel...): only clearly "
                              f"tube-shaped voxels kept ({int((strong & organs).sum())} of {before})")
 
+    zones, zone_thr = None, {}
+    if masks.get("blood") is not None:
+        say("checking for parts of the arteries where the dye is fainter")
+        min_c = NO_CONTRAST_HU if modality == "CT" else 0.25 * contrast
+        zones, zone_thr, fade_recs = _fading_zones(arr, sp, masks["blood"], excl, organs, masks.get("vein"), tissue,
+                                                   blood, thr, contrast, min_c)
+        if zones is not None:
+            lut = np.full(max(zone_thr) + 1, np.inf, np.float32)
+            for k_, t_ in zone_thr.items():
+                lut[k_] = t_
+            zi = np.nonzero(zones)
+            add = arr[zi] >= lut[zones[zi]]
+            before = int(strong.sum())
+            strong[tuple(c_[add] for c_ in zi)] = True
+            del zi, add
+            used = [r_ for r_ in fade_recs if r_["used"]]
+            sources["fainter_dye"] = (
+                f"{len(used)} part(s) of the main arteries have fainter dye (blood "
+                f"{min(r_['blood'] for r_ in used):.0f}-{max(r_['blood'] for r_ in used):.0f} instead of {blood:.0f}); "
+                f"there the edge is half-way to their own blood ({min(zone_thr.values()):.0f}-"
+                f"{max(zone_thr.values()):.0f}), adding {int(strong.sum()) - before} voxels. " + FADING_RULE)
+            warnings.append(f"The dye is fainter in {len(used)} part(s) of the main arteries (blood down to "
+                            f"{min(r_['blood'] for r_ in used):.0f} instead of {blood:.0f}); their walls were placed "
+                            "half-way to their own blood brightness (listed in case_info.json under fainter_dye).")
+        skipped = [r_ for r_ in fade_recs if not r_["used"]]
+        if skipped:
+            warnings.append(f"In {len(skipped)} part(s) of what the AI labels as main arteries the inside is hardly "
+                            f"brighter than tissue (down to {min(r_['blood'] for r_ in skipped):.0f}, tissue "
+                            f"{tissue:.0f}): the dye is too faint there, or it is clot. No wall was placed from those "
+                            "parts; check them (slices listed in case_info.json under fainter_dye_skipped).")
+            sources["fainter_dye_skipped"] = "; ".join(f"slice {r_['slice']}: {r_['blood']:.0f}" for r_ in skipped[:40])
     low = None
     if detail == "max" and V is not None:
         low = tissue + 0.4 * contrast
@@ -760,16 +954,23 @@ def segment_vessels(img, modality: str = "CT", seeds: Optional[List[Sequence[flo
         weak = (arr >= low) & (V >= 0.12) & ~strong & ~excl
         if organs is not None:
             weak &= ~organs
-        dist = ndi.distance_transform_edt(~strong)
+        # "touches the main vessels" = some voxel within 1.75 voxels of them, "reaches 2+ voxels away" = some voxel
+        # at least 2 voxels away. On the voxel grid both are decided by the 3x3x3 neighbourhood (distances 1, 1.41
+        # and 1.73 are inside it, 2 and more outside), so one dilation gives exactly what a full distance map gave,
+        # with a small fraction of the memory (a distance map of a whole-body scan took several GB)
+        near1 = ndi.binary_dilation(strong, structure=np.ones((3, 3, 3), bool)).view(np.uint8)
         wl, wn = ndi.label(weak, structure=np.ones((3, 3, 3)))
         added = 0
         if wn:
-            reach = ndi.maximum(dist, wl, index=np.arange(1, wn + 1))
-            touch = ndi.minimum(dist, wl, index=np.arange(1, wn + 1))
-            good = np.flatnonzero((reach >= 2.0) & (touch <= 1.75)) + 1
+            idx_ = np.arange(1, wn + 1)
+            touch = ndi.maximum(near1, wl, index=idx_) > 0
+            reach = ndi.minimum(near1, wl, index=idx_) == 0
+            good = np.flatnonzero(reach & touch) + 1
             add = np.isin(wl, good)
             added = int(add.sum())
             strong |= add
+            del add, touch, reach
+        del weak, near1, wl                 # (whole-scan arrays: freed before the memory-heavy steps below)
         sources["thin_vessels"] = f"{added} voxels added as thin vessels branching off the main vessels"
     traced_pieces: List[Dict] = []
     faint_zyx = np.zeros((0, 3), np.int32)
@@ -788,6 +989,7 @@ def segment_vessels(img, modality: str = "CT", seeds: Optional[List[Sequence[flo
     elif not trace_faint:
         sources["faint_tracing"] = "switched off"
 
+    V = None                                # vesselness is not needed below: free it (whole scan, 4 bytes a voxel)
     say("cleaning up")
     strong = ndi.binary_fill_holes(strong)  # enclosed cavities only (e.g. a calcium spot inside the lumen)
     av_cuts: List[Dict] = []
@@ -831,6 +1033,14 @@ def segment_vessels(img, modality: str = "CT", seeds: Optional[List[Sequence[flo
             warnings.append("No piece touches a clicked point or an AI-labelled vessel: kept all elongated pieces.")
     mask = np.isin(lab, sorted(keep_ids))
     vox_ml = float(np.prod(sp)) / 1000.0
+    found_ml = float(mask.sum()) * vox_ml
+    if found_ml > MAX_PLAUSIBLE_VESSEL_ML:
+        raise ScanNotSuitable(
+            f"The vessel search spread into {found_ml / 1000:.1f} litres - more than all the blood vessels of a body "
+            "hold - so it leaked into the tissue around the vessels. Usual causes: no or very weak contrast in the "
+            "blood, or CT numbers that are not true Hounsfield units. VesselPath stopped instead of building a wrong "
+            "model. Check the scan in the viewer; if it is a contrast scan, click inside a well-filled vessel and try "
+            "again.")
     # separate tube-shaped pieces that were NOT kept (a blocked vessel's continuation can be among them)
     unkept = []
     if keep != "all" and n:
@@ -904,6 +1114,10 @@ def segment_vessels(img, modality: str = "CT", seeds: Optional[List[Sequence[flo
     res_ = SegmentationResult(out, blood, bsd, tissue, thr, low, sources, warnings, stats, calc_img, spots, cinfo,
                               unkept, av_cuts, traced_pieces)
     res_.wall_avoid_mask = avoid_img
+    if zones is not None:
+        zimg = sitk.GetImageFromArray(zones)
+        zimg.CopyInformation(img)
+        res_.edge_zones, res_.edge_zone_thresholds = zimg, dict(zone_thr)
     if len(faint_zyx):
         D_ = np.array(img.GetDirection(), float).reshape(3, 3)
         res_.faint_voxels_lps = (faint_zyx[:, ::-1] * np.array(img.GetSpacing())) @ D_.T + np.array(img.GetOrigin())

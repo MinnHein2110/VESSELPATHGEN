@@ -430,6 +430,31 @@ def run(verbose: bool = False) -> Dict:
            f"connected part reaches {r_bl:.1f} mm (block starts at 12 mm); voxels inside the block={gap_bl}; "
            f"continuations added={seg_b.stats.get('faint_continuations_added')}")
 
+    # 15. dye fading along a main artery (scan ahead of the dye): the wall stays half-way to the LOCAL blood
+    ph_fd = phantoms.Phantom([phantoms.Tube((0, 0, 0), (0, 0, 60), 5.0, 5.0, "full"),
+                              phantoms.Tube((0, 0, 60), (0, 0, 120), 5.0, 5.0, "fading", 1.0, 0.35)],
+                             spacing=(0.74, 0.74, 1.50))
+    ph_fd.psf_sigma_mm, ph_fd.noise = 0.5, 12.0
+    img_fd, _ = phantoms.rasterize(ph_fd)
+    a_fd = sitk.GetArrayViewFromImage(img_fd)
+    zz_, yy_, xx_ = np.meshgrid(np.arange(a_fd.shape[0]), np.arange(a_fd.shape[1]), np.arange(a_fd.shape[2]), indexing="ij")
+    o_fd, s_fd = np.array(img_fd.GetOrigin()), np.array(img_fd.GetSpacing())
+    Xf, Yf, Zf = o_fd[0] + xx_ * s_fd[0], o_fd[1] + yy_ * s_fd[1], o_fd[2] + zz_ * s_fd[2]
+    art_fd = ((Xf ** 2 + Yf ** 2) <= 5.0 ** 2) & (Zf >= 0) & (Zf <= 120)       # the AI's main-artery label
+    del zz_, yy_, xx_, Xf, Yf
+    seg_fd = segment.segment_vessels(img_fd, "CT", masks={"blood": art_fd, "connect": art_fd, "artery": art_fd},
+                                     use_bone_heuristic=False)
+    m_fd = sitk.GetArrayViewFromImage(seg_fd.mask) > 0
+    zc = o_fd[2] + np.arange(m_fd.shape[0]) * s_fd[2]
+    r_eq = np.sqrt(m_fd.sum(axis=(1, 2)) * s_fd[0] * s_fd[1] / np.pi)
+    far = (zc >= 95) & (zc <= 112)                     # blood fades to 35-48% of the way from tissue to full blood
+    near = (zc >= 10) & (zc <= 50)
+    _check(res, "dye fading along a main artery: the wall follows the local blood (radius 5 mm where faint too)",
+           far.any() and float(np.abs(r_eq[far] - 5.0).max()) <= 0.6 and float(np.abs(r_eq[near] - 5.0).max()) <= 0.6
+           and bool(seg_fd.edge_zone_thresholds),
+           f"radius from the mask where faint {r_eq[far].min():.2f}-{r_eq[far].max():.2f} mm, where full "
+           f"{r_eq[near].min():.2f}-{r_eq[near].max():.2f} mm; {len(seg_fd.edge_zone_thresholds)} zone(s)")
+
     ok = all(r["ok"] for r in res)
     n_ok = sum(r["ok"] for r in res)
     return {"ok": ok, "summary": f"{n_ok}/{len(res)} checks passed in {time.time() - t0:.0f} s", "results": res,

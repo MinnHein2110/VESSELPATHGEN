@@ -1018,6 +1018,7 @@ class VesselPathWidget(ScriptedLoadableModuleWidget):
 
         def go():
             notes = []
+            self._precheck_scan()          # shifted CT numbers or no contrast: stop now, before minutes of AI
             if self.sUseAI.checked and self.case.labels is None and self.case.modality in ("CT", "MR"):
                 try:
                     self._say("AI labelling (TotalSegmentator) - this can take several minutes...")
@@ -1262,9 +1263,18 @@ class VesselPathWidget(ScriptedLoadableModuleWidget):
             return
         self._run("AI labelling (TotalSegmentator)", self._run_ai)
 
+    def _precheck_scan(self):
+        """Same stop rules as 'Find vessels', checked quickly before the slow AI step (reads only a box around the
+        clicked points). Raises ScanNotSuitable with a plain-words reason."""
+        from vesselpath import segment as vp_segment
+        seeds = self._points_lps(self.seedNode) if self.seedNode is not None else []
+        vp_segment.precheck_scan(self.case.image, seeds, self.case.modality)
+
     def _run_ai(self):
         import sitkUtils
         import TotalSegmentator as TSM
+
+        self._precheck_scan()
 
         logic = TSM.TotalSegmentatorLogic()
         wp = os.environ.get("TOTALSEG_WEIGHTS_PATH")
@@ -1277,37 +1287,86 @@ class VesselPathWidget(ScriptedLoadableModuleWidget):
         label_arr = None
         class_map = {}
         notes = []
+        used_fast = quality == "fast"
         for task in tasks:
-            seg = slicer.mrmlScene.AddNewNodeByClass("vtkMRMLSegmentationNode", f"VP AI {task}")
             q = quality if task in ("total", "total_mr") else None
             try:
-                logic.process(self.volumeNode, seg, quality=q, task=task)
+                lab, cm, info = self._ai_task_in_pieces(logic, task, q, len(class_map))
             except Exception as e:
-                if q == "normal":
-                    notes.append(f"{task}: full-resolution run failed ({e}); retried in fast mode")
-                    self.boneMargin.setValue(2.0)
-                    logic.process(self.volumeNode, seg, quality="fast", task=task)
-                else:
+                if q != "normal" or type(e).__name__ == "StopPieces":
                     raise
-            lab, cm = self.logic.segmentation_to_labels(seg, self.volumeNode, offset=len(class_map))
+                notes.append(f"{task}: the full-resolution AI did not fit in memory even in small pieces ({e}); "
+                             "retried in fast mode")
+                self.boneMargin.setValue(2.0)
+                used_fast = True
+                lab, cm, info = self._ai_task_in_pieces(logic, task, "fast", len(class_map))
+            if info.get("pieces", 1) > 1:
+                notes.append(f"{task}: the AI ran in {info['pieces']} pieces to fit in memory "
+                             f"({info['context_mm']:.0f} mm of extra scan around each; every slice labelled once)")
             if label_arr is None:
                 label_arr = lab
             else:
                 label_arr = np.where(lab > 0, lab, label_arr)
             class_map.update(cm)
-            seg.GetDisplayNode().SetVisibility(False)
         import SimpleITK as sitk
 
         lab_img = sitk.GetImageFromArray(label_arr.astype(np.uint16))
         lab_img.CopyInformation(self.case.image)
-        self.case.set_labels(lab_img, class_map, fast=(quality == "fast"))
-        if quality == "fast":
+        self.case.set_labels(lab_img, class_map, fast=used_fast)
+        if used_fast:
             self.boneMargin.setValue(2.0)
         self._show_scan_check()
         names = sorted(set(class_map.values()))
         vessels = [n for n in names if any(w in n for w in ("aorta", "artery", "vein", "vena", "trunk"))]
-        self.aiText.setHtml(f"<b>{len(names)} structures labelled</b> ({', '.join(tasks)}, {quality} mode). "
+        self.aiText.setHtml(f"<b>{len(names)} structures labelled</b> ({', '.join(tasks)}, "
+                            f"{'fast' if used_fast else quality} mode). "
                             f"Vessels recognised: {', '.join(vessels) or 'none'}" + "".join(f"<p>{n}</p>" for n in notes))
+
+    def _ai_task_in_pieces(self, logic, task, quality, offset):
+        """One AI task on the scan, in memory-sized pieces along the slices (vesselpath.aipieces): one piece - the
+        whole scan, exactly as before - when the memory allows; otherwise each piece is labelled with extra scan
+        around it, only its middle is kept, and the kept parts are put back together. A piece that runs out of
+        memory makes the next try use pieces half as long. Returns (label array, {value: class}, info)."""
+        import SimpleITK as sitk
+        import sitkUtils
+        from vesselpath import aipieces
+
+        img = self.case.image
+        nx, ny, nz = img.GetSize()
+        names = {}                        # class name -> label value, the same in every piece
+
+        def run_piece(k0, k1):
+            whole = (k0, k1) == (0, nz)
+            node = self.volumeNode if whole else sitkUtils.PushVolumeToSlicer(
+                sitk.RegionOfInterest(img, [nx, ny, k1 - k0], [0, 0, k0]), None, "VP AI piece")
+            seg = slicer.mrmlScene.AddNewNodeByClass("vtkMRMLSegmentationNode", f"VP AI {task}" + ("" if whole else " piece"))
+            keep_seg = False
+            try:
+                slicer.app.processEvents()
+                try:
+                    logic.process(node, seg, quality=quality, task=task)
+                except Exception as e:
+                    # not a memory problem: smaller pieces would not help
+                    if type(e).__name__ == "InstallError" or "cancel" in str(e).lower() or "licen" in str(e).lower():
+                        raise aipieces.StopPieces(str(e))
+                    raise
+                lab, cm = self.logic.segmentation_to_labels(seg, node)
+                keep_seg = whole
+            finally:
+                if keep_seg:
+                    seg.GetDisplayNode().SetVisibility(False)
+                else:
+                    slicer.mrmlScene.RemoveNode(seg)
+                if not whole:
+                    slicer.mrmlScene.RemoveNode(node)
+            out = np.zeros(lab.shape, np.uint16)
+            for v, cls in cm.items():
+                out[lab == v] = names.setdefault(cls, offset + len(names) + 1)
+            return out
+
+        arr, info = aipieces.label_in_pieces(img.GetSize(), img.GetSpacing(), quality == "fast", run_piece,
+                                             log=lambda m: self._say("AI labelling: " + m))
+        return arr, {v: k for k, v in names.items()}, info
 
     # ------------------------------------------------------------------ 3. vessels
     def onFindVessels(self):

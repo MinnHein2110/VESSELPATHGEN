@@ -90,8 +90,8 @@ def _seg_tri(p0, p1, A, B, C, eps=1e-9):
     return ok & (u > tol) & (v > tol) & (u + v < 1 - tol) & (t > tol) & (t < 1 - tol)
 
 
-def self_intersections(V: np.ndarray, F: np.ndarray, max_pairs: int = 30_000_000) -> Dict:
-    """Find pairs of non-adjacent triangles that cross each other."""
+def self_intersections(V: np.ndarray, F: np.ndarray, max_pairs: int = 30_000_000, return_pairs: bool = False) -> Dict:
+    """Find pairs of non-adjacent triangles that cross each other (return_pairs: also their triangle indices)."""
     if len(F) < 4:
         return {"self_intersecting_pairs": 0}
     T = V[F]
@@ -168,4 +168,75 @@ def self_intersections(V: np.ndarray, F: np.ndarray, max_pairs: int = 30_000_000
     if n:
         locs = T[a[hit]].mean(axis=1)[:5]
         out["self_intersection_examples_lps_mm"] = locs.round(2).tolist()
+    if return_pairs:
+        out["pairs"] = np.stack([a[hit], b[hit]], 1) if n else np.zeros((0, 2), np.int64)
     return out
+
+
+def crossing_triangles(V: np.ndarray, F: np.ndarray, tile: float = 30.0, max_triangles: int = 8_000_000):
+    """Indices of all triangles that cross another one, found tile by tile (memory-light). Returns (indices, note);
+    indices is None when the mesh is too big to check."""
+    if len(F) > max_triangles:
+        return None, "too many triangles to check"
+    C = V[F].mean(1)
+    lo = C.min(0)
+    key = np.floor((C - lo) / tile).astype(np.int64)
+    hit, skipped = [], 0
+    order = np.lexsort(key.T[::-1])
+    ks = key[order]
+    brk = np.flatnonzero(np.any(np.diff(ks, axis=0) != 0, axis=1)) + 1
+    for grp in np.split(order, brk):
+        k = key[grp[0]]
+        cmin = lo + k * tile - 1.0
+        cmax = lo + (k + 1) * tile + 1.0
+        sel = np.flatnonzero(np.all((C >= cmin) & (C <= cmax), axis=1))
+        Fs = F[sel]
+        u, inv = np.unique(Fs, return_inverse=True)
+        r = self_intersections(V[u], inv.reshape(-1, 3), return_pairs=True)
+        if r.get("self_intersecting_pairs", 0) < 0:
+            skipped += 1
+            continue
+        if len(r["pairs"]):
+            hit.append(sel[r["pairs"].ravel()])
+    idx = np.unique(np.concatenate(hit)) if hit else np.zeros(0, np.int64)
+    return idx, ("%d dense tiles not checked" % skipped if skipped else "")
+
+
+def uncross(V_now: np.ndarray, V_safe: np.ndarray, F: np.ndarray, max_rounds: int = 6):
+    """Remove crossing triangles by putting the corners of crossing triangles (and, round by round, a growing ring
+    of neighbours) back to their positions in V_safe, a version of the same mesh without crossings (for example the
+    unsmoothed wall, which lies where the scan's brightness says). Returns (V, report)."""
+    V = V_now.copy()
+    rep = {"rounds": 0, "vertices_put_back": 0, "crossing_before": None, "crossing_after": None}
+    nv = len(V)
+    # vertex -> triangles (CSR) to grow rings of neighbours
+    tri_of = np.repeat(np.arange(len(F)), 3)
+    vtx = F.ravel()
+    o = np.argsort(vtx, kind="stable")
+    vtx_s, tri_s = vtx[o], tri_of[o]
+    start = np.searchsorted(vtx_s, np.arange(nv + 1))
+    moved = np.zeros(nv, bool)
+    for rnd in range(max_rounds):
+        idx, note = crossing_triangles(V, F)
+        if idx is None:
+            rep["note"] = note
+            break
+        if rep["crossing_before"] is None:
+            rep["crossing_before"] = int(len(idx))
+        rep["crossing_after"] = int(len(idx))
+        if len(idx) == 0:
+            break
+        sel = np.zeros(nv, bool)
+        sel[F[idx].ravel()] = True
+        for _ in range(rnd + 1):                        # ring 1 in the first round, 2 in the second, ...
+            vs = np.flatnonzero(sel)
+            tris = np.concatenate([tri_s[start[v]:start[v + 1]] for v in vs]) if len(vs) else np.zeros(0, int)
+            sel[F[tris].ravel()] = True
+        V[sel] = V_safe[sel]
+        moved |= sel
+        rep["rounds"] = rnd + 1
+    else:
+        idx, _ = crossing_triangles(V, F)
+        rep["crossing_after"] = None if idx is None else int(len(idx))
+    rep["vertices_put_back"] = int(moved.sum())
+    return V, rep

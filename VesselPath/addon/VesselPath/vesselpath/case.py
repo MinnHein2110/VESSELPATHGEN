@@ -175,8 +175,11 @@ class Case:
             self._log("building 3D surface")
             thr = self.seg.threshold if self.seg is not None else None
             low_thr = self.seg.low_threshold if self.seg is not None else None
+            ez = getattr(self.seg, "edge_zones", None) if self.seg is not None else None
+            # (an edited mask keeps the zones: they only say where the dye is fainter, not where the vessels are)
             self.surface, self.surface_report = surface.mask_to_surface(
-                self.mask, smoothing_iterations, image=self.image, threshold=thr, low_threshold=low_thr
+                self.mask, smoothing_iterations, image=self.image, threshold=thr, low_threshold=low_thr,
+                edge_zones=ez, zone_thresholds=getattr(self.seg, "edge_zone_thresholds", None) if ez is not None else None
             )
             self._log(f"surface: {self.surface_report}")
         self.graph = centerline.build_graph(self.mask, surface=self.surface, progress=self._log)
@@ -191,8 +194,13 @@ class Case:
             surf2, self.blur_report = surface.correct_for_blur(
                 self.surface, self.image, self.graph,
                 threshold=None if sg is None else sg.threshold, tissue=None if sg is None else sg.tissue,
-                avoid_mask=None if sg is None else (getattr(sg, "wall_avoid_mask", None) or sg.calcium_mask))
+                avoid_mask=None if sg is None else (getattr(sg, "wall_avoid_mask", None) or sg.calcium_mask),
+                edge_zones=None if sg is None else getattr(sg, "edge_zones", None),
+                zone_thresholds=None if sg is None else getattr(sg, "edge_zone_thresholds", None))
             if self.blur_report.get("applied"):
+                surf2, fix = surface.uncross_moved_walls(self.surface, surf2)
+                if fix is not None:
+                    self.blur_report["crossing_fix"] = fix
                 self.surface, corrected = surf2, True          # (the network's radii were raised with the walls)
                 self.surface_report = dict(self.surface_report or {}, **surface.surface_report(self.surface))
                 b_ = self.blur_report["blur"]

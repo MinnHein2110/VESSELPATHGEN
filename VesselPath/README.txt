@@ -147,3 +147,47 @@ UPDATE 2026-12-11 - big scans: much less memory, much faster network step
     coverage, centreline points), 161 vessels of the real scan compared with
     the old code (largest difference 0.0), self-test 35/35.
   - Backup of the previous files: addon\VesselPath\backup_before_2026-12-11_bigscan
+
+UPDATE 2026-12-11 (2) - accuracy fixes found with the AVT test
+  - Scans VesselPath cannot use now stop at once with a plain message, instead
+    of producing a wrong model (or running out of memory):
+      * CT numbers shifted by +1024 (fat reads about +920 instead of -100).
+        Load the scan in true Hounsfield units (DICOM does this by itself).
+      * No contrast dye in the blood: the blood is less than 40 HU brighter
+        than the tissue around it. VesselPath needs a CT angiography or an MR
+        angiography. On such a CT it used to spread through all soft tissue
+        (6-9 litres of "vessels").
+      * A vessel search that spreads into more than 4 litres.
+    The first two are checked in a second, at the clicked point, BEFORE the
+    slow AI step, and again when the vessels are found. The scan check panel
+    also shows "CT numbers: look shifted".
+  - Fainter dye in part of the main arteries (for example the leg or neck
+    arteries when the scan ran ahead of the dye): the wall there is now placed
+    half-way between THAT part's own blood brightness and the tissue - the same
+    half-way rule as everywhere else, with the local blood. Measured deep inside
+    the AI-labelled main arteries in 15 mm slabs, used only within 2 mm of them,
+    never in bone, organs or veins, and only where the dye is still at least
+    40 HU above tissue. The panel lists it as a warning. On one test scan (D3)
+    this recovered 17 of the 21 ml of iliac artery that was missed.
+  - AI labelling in memory-sized pieces: before the AI starts, VesselPath reads
+    how much memory is free. If the whole scan fits, it runs at once exactly as
+    before. If not, the scan is cut head-to-foot into pieces short enough for
+    the free memory; each piece is labelled with 80 mm of extra scan above and
+    below the part that is kept (so no kept voxel sits at a cut), and the kept
+    parts are put back together - every slice labelled exactly once. If a piece
+    still runs out of memory, the next try uses pieces half as long, down to
+    the shortest pieces (20 mm kept, 30 mm extra each side). Only if even that
+    fails does it switch to the fast AI, as before. Smaller pieces take longer;
+    the AI panel says when pieces were used. (The accuracy test uses the same
+    code.)
+  - Crossing triangles: smoothing the 3D model could push a few triangles
+    through each other (a CFD mesher rejects that). The corners of such
+    triangles are now put back to their unsmoothed position, after smoothing
+    and again after the blur correction (one test scan: 104 -> 0).
+  - Less memory in the vessel search: it no longer builds a full distance map
+    for the thin-vessel step (one neighbourhood test decides exactly the
+    same), and it frees its large working arrays as soon as they are done. On
+    one test scan its peak fell from 3.1 to 2.3 GB; results identical.
+  - Self-test: 36 checks (new: dye fading along an artery keeps the right
+    radius). The test phantoms give the same numbers as before.
+  - Backup of the previous files: addon\VesselPath\backup_before_2026-12-11_accuracy

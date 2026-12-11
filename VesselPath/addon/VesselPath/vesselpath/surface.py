@@ -64,15 +64,76 @@ def _same_grid(a, b, tol: float = 1e-3) -> bool:
             and np.allclose(a.GetDirection(), b.GetDirection(), rtol=0, atol=tol))
 
 
+UNCROSS_RULE = ("Smoothing can push two walls that lie very close together (two touching vessels, a tight fold) "
+                "through each other. Where smoothed triangles cross, their corners (and a small ring around them) are "
+                "put back where the unsmoothed wall was - the half-way brightness of the scan itself - which has no "
+                "crossings.")
+
+
+def _uncross_after_smoothing(raw, smooth):
+    """Undo the smoothing only where it made triangles cross (rule: UNCROSS_RULE). Returns (surface, report)."""
+    from vtk.util import numpy_support as ns
+    import vtk
+    from .checks import uncross
+    if raw.GetNumberOfPoints() != smooth.GetNumberOfPoints() or raw.GetNumberOfPolys() != smooth.GetNumberOfPolys():
+        return smooth, {"applied": False, "reason": "smoothed mesh does not match the unsmoothed one"}
+    cells = ns.vtk_to_numpy(smooth.GetPolys().GetConnectivityArray())
+    offs = ns.vtk_to_numpy(smooth.GetPolys().GetOffsetsArray())
+    if len(cells) != 3 * (len(offs) - 1):
+        return smooth, {"applied": False, "reason": "not a triangle mesh"}
+    F = cells.reshape(-1, 3).astype(np.int64)
+    Vs = ns.vtk_to_numpy(smooth.GetPoints().GetData()).astype(np.float64)
+    Vr = ns.vtk_to_numpy(raw.GetPoints().GetData()).astype(np.float64)
+    V, rep = uncross(Vs, Vr, F)
+    rep["applied"] = True
+    rep["rule"] = UNCROSS_RULE
+    if rep.get("vertices_put_back"):
+        out = vtk.vtkPolyData()
+        out.DeepCopy(smooth)
+        pts = vtk.vtkPoints()
+        pts.SetData(ns.numpy_to_vtk(V, deep=True))
+        out.SetPoints(pts)
+        return out, rep
+    return smooth, rep
+
+
+def uncross_moved_walls(before, after):
+    """After walls were moved (blur correction): where moved triangles cross, put their corners (and a small ring)
+    back where they were before the move. Returns (surface, report or None)."""
+    from vtk.util import numpy_support as ns
+    import vtk
+    from .checks import uncross
+    if before.GetNumberOfPoints() != after.GetNumberOfPoints() or before.GetNumberOfPolys() != after.GetNumberOfPolys():
+        return after, None
+    cells = ns.vtk_to_numpy(after.GetPolys().GetConnectivityArray())
+    offs = ns.vtk_to_numpy(after.GetPolys().GetOffsetsArray())
+    if len(cells) != 3 * (len(offs) - 1):
+        return after, None
+    F = cells.reshape(-1, 3).astype(np.int64)
+    Va = ns.vtk_to_numpy(after.GetPoints().GetData()).astype(np.float64)
+    Vb = ns.vtk_to_numpy(before.GetPoints().GetData()).astype(np.float64)
+    V, rep = uncross(Va, Vb, F)
+    if rep.get("vertices_put_back"):
+        out = vtk.vtkPolyData()
+        out.DeepCopy(after)
+        pts = vtk.vtkPoints()
+        pts.SetData(ns.numpy_to_vtk(V, deep=True))
+        out.SetPoints(pts)
+        return out, rep
+    return after, rep
+
+
 def mask_to_surface(mask_img, smoothing_iterations: int = 20, passband: Optional[float] = None,
                     label: int = 1, image=None, threshold: Optional[float] = None,
-                    low_threshold: Optional[float] = None) -> Tuple["object", Dict]:
+                    low_threshold: Optional[float] = None, edge_zones=None,
+                    zone_thresholds: Optional[Dict[int, float]] = None) -> Tuple["object", Dict]:
     """Return (vtkPolyData surface in LPS mm, report).
 
     With the scan (``image``) and the lumen edge ``threshold`` the wall is placed between voxels, where the scan
     crosses the half-way brightness (sub-voxel, greyscale), but only around the vessel mask: everything outside
     the mask that is bright (bone, calcium, other vessels, parts you erased) is held below the edge, and every
-    mask voxel stays inside.  Mask voxels darker than the edge (painted with the fixing tools, filled cavities,
+    mask voxel stays inside.  Where the dye is fainter (``edge_zones``, see segment.FADING_RULE) zone k uses its own
+    edge ``zone_thresholds[k]``.  Mask voxels darker than the edge (painted with the fixing tools, filled cavities,
     faint thin branches) are treated like blood, so their wall sits on the voxel faces as before.  Without the scan
     the wall is placed on the voxel faces (discrete flying edges)."""
     import SimpleITK as sitk
@@ -121,9 +182,20 @@ def mask_to_surface(mask_img, smoothing_iterations: int = 20, passband: Optional
         # bright things outside the mask (bone, calcium, other vessels, parts you erased) are held below the edge.
         # Only voxels at or above the edge threshold: the vessel's own half-in/half-out edge voxels are darker and
         # keep their real values - they are what places the wall between voxels.
-        hard_excl = ((~am) & (F >= thr)) | sep_excl
-        dark_in = am & (F < thr)
-        F -= thr
+        T = thr
+        if edge_zones is not None and zone_thresholds and _same_grid(edge_zones, mask_img):
+            zs = sitk.GetArrayViewFromImage(edge_zones)[sl]
+            if zs.any():
+                lut = np.full(int(max(zone_thresholds)) + 1, thr, np.float32)
+                for k_, t_ in zone_thresholds.items():
+                    lut[int(k_)] = float(t_)
+                T = lut[zs]
+                note += f" (own edge in {len(zone_thresholds)} part(s) where the dye is fainter)"
+            del zs
+        hard_excl = ((~am) & (F >= T)) | sep_excl
+        dark_in = am & (F < T)
+        F -= T
+        del T
         F[hard_excl] = -margin
         band = ndi.binary_dilation(am, structure=st26) & (~hard_excl)
         np.minimum(F, -margin, out=F, where=~band)
@@ -222,9 +294,14 @@ def mask_to_surface(mask_img, smoothing_iterations: int = 20, passband: Optional
         ws.NormalizeCoordinatesOn()
         ws.Update()
         surf = ws.GetOutput()
+    uncross_rep = None
+    if smoothing_iterations > 0:
+        surf, uncross_rep = _uncross_after_smoothing(raw, surf)
     surf = clean_and_orient(surf)
 
     report = surface_report(surf)
+    if uncross_rep is not None:
+        report["crossing_fix"] = uncross_rep
     report["extraction"] = extraction_mode
     report["smoothing"] = {"method": "windowed sinc (volume-preserving)", "iterations": int(smoothing_iterations),
                            "passband": pb}
@@ -387,6 +464,20 @@ def _sample_mask(mask_img, Q: np.ndarray) -> np.ndarray:
     return out
 
 
+def _sample_labels(label_img, Q: np.ndarray) -> np.ndarray:
+    """Label value of the nearest voxel at physical points Q (outside the image = 0)."""
+    import SimpleITK as sitk
+
+    M4 = np.linalg.inv(index_to_physical(label_img))
+    ijk = np.round(Q @ M4[:3, :3].T + M4[:3, 3]).astype(np.int64)
+    arr = sitk.GetArrayViewFromImage(label_img)
+    size = np.array(arr.shape)[::-1]
+    ok = np.all((ijk >= 0) & (ijk < size), axis=1)
+    out = np.zeros(len(Q), np.int64)
+    out[ok] = arr[ijk[ok, 2], ijk[ok, 1], ijk[ok, 0]]
+    return out
+
+
 def _grow_mask(mask_img, P: np.ndarray, mm: float):
     """mask_img grown by `mm` (ellipsoid in voxels), computed only in the box around points P (+ margin)."""
     import SimpleITK as sitk
@@ -495,7 +586,7 @@ def measure_blur(surface, image, graph, min_radius_mm: float = 3.0, max_profiles
 def correct_for_blur(surface, image, graph, blur: Optional[Dict] = None, max_shift_mm: float = 0.4,
                      max_frac: float = 0.3, smooth_iter: int = 8, update_radii: bool = True,
                      threshold: Optional[float] = None, tissue: Optional[float] = None, avoid_mask=None,
-                     max_turn_deg: float = 60.0):
+                     max_turn_deg: float = 60.0, edge_zones=None, zone_thresholds: Optional[Dict[int, float]] = None):
     """Move each wall point outward by the amount the scanner blur pulled it in (see BLUR_RULE).
     Returns (new_surface, report).  The surface topology (and watertightness) is unchanged.  With update_radii the
     network's radii are raised by the mean outward move of the wall around each centreline point (the area-equivalent
@@ -528,7 +619,12 @@ def correct_for_blur(surface, image, graph, blur: Optional[Dict] = None, max_shi
         # only walls that sit on the half-way brightness: walls drawn on voxel faces (faint or painted pieces)
         # were not pulled in by blur
         Iv = _sample(image, P).astype(np.float64)
-        on_edge = np.abs(Iv - threshold) <= 0.35 * (threshold - tissue)
+        Tp = np.full(len(P), float(threshold))
+        if edge_zones is not None and zone_thresholds:
+            zp = _sample_labels(edge_zones, P)
+            for k_, t_ in zone_thresholds.items():
+                Tp[zp == int(k_)] = float(t_)
+        on_edge = np.abs(Iv - Tp) <= 0.35 * np.maximum(Tp - tissue, 1e-6)
         skipped["not_on_half_way_brightness"] = int((valid & ~on_edge).sum())
         valid &= on_edge
     if avoid_mask is not None:

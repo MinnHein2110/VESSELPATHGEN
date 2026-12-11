@@ -24,12 +24,13 @@ import traceback
 import numpy as np
 
 SCORING_VERSION = 2
-BIG_SCAN_VOXELS = 60_000_000      # above this: crop to the body and run the AI in 3 chunks (memory)
-SEAM_ZONE_HALF_MM = 30.0          # labels within this distance of a chunk join are replaced ...
-SEAM_SLAB_HALF_MM = 100.0         # ... by a separate AI run on a slab of the scan centred on the join
+BIG_SCAN_VOXELS = 60_000_000      # above this: crop the scan to the body first (only air and table left out)
+SEAM_ZONE_HALF_MM = 30.0          # accuracy within this distance of a chunk join is reported separately
+# the AI runs in memory-sized pieces with VesselPath's own code (vesselpath/aipieces.py, also used by the app)
 T0 = time.time()
 STEP_TIMES = {}
 CASE_NAME = ""
+MIN_CHUNKS = 1                    # --min-chunks: the join check forces pieces even when the whole scan would fit
 
 
 def say(msg):
@@ -264,54 +265,76 @@ def body_box(img_hu, margin_mm=10.0):
     return int(x0), int(y0), int(z0), int(x1), int(y1), int(z1)
 
 
-def ai_labels(img_hu, work_dir, quality, split=False):
+def free_memory_gb():
+    """Memory free for new programs right now (GB), or None if it cannot be read (VesselPath's own reading)."""
+    from vesselpath import aipieces
+    return aipieces.free_memory_gb()
+
+
+def ai_labels(img_hu, work_dir, quality, min_chunks=1):
     """TotalSegmentator 'total' on the scan, then grouped into VesselPath's label image exactly as the app's
     VesselPathLogic.segmentation_to_labels does (bones/muscles/organs/lungs as groups, every vessel class and a few
-    landmarks individually; individual classes painted last).  quality 'normal' falls back to 'fast' on failure
-    (as the app does when the full-resolution run fails, e.g. out of GPU memory)."""
+    landmarks individually; individual classes painted last).  The scan is labelled in as many pieces as the free
+    memory needs, with VesselPath's own piece-by-piece code (vesselpath.aipieces, the same the app uses): a piece
+    that runs out of memory makes the next try use twice as many pieces, down to the smallest pieces; quality
+    'normal' falls back to 'fast' only if even that fails (as the app does)."""
     import SimpleITK as sitk
     from totalsegmentator.map_to_binary import class_map as TS_MAP
-    from vesselpath import naming
+    from vesselpath import aipieces, naming
 
-    nii_in = os.path.join(work_dir, "_ai_input.nii.gz")
-    nii_out = os.path.join(work_dir, "_ai_labels.nii.gz")
-    sitk.WriteImage(img_hu, nii_in)
-    note = ""
-    test_fast = os.environ.get("VP_AI_TEST_FAST_SPLIT") == "1"     # testing only: chunks + repair in fast mode
-    split = bool(split and (quality == "normal" or test_fast))
-    ok, why = _run_totalsegmentator(nii_in, nii_out, fast=(quality == "fast"), split=split)
-    if not ok:
-        if quality != "normal":
-            raise RuntimeError("AI labelling failed: " + why)
-        note = ("full-resolution AI run failed (%s); retried in fast mode, as the app does" % why)
-        say("  " + note)
-        quality = "fast"
-        split = False
-        ok, why = _run_totalsegmentator(nii_in, nii_out, fast=True, split=False)
-        if not ok:
-            raise RuntimeError("AI labelling failed in fast mode too: " + why)
-    try:
-        lab = sitk.ReadImage(nii_out)
-    finally:
-        for p_ in (nii_in,):
+    test_fast = os.environ.get("VP_AI_TEST_FAST_SPLIT") == "1"   # testing only: pieces in fast mode
+    nx, ny, nz = img_hu.GetSize()
+
+    def run_piece_for(fast):
+        def run_piece(k0, k1):
+            sub = sitk.RegionOfInterest(img_hu, [nx, ny, k1 - k0], [0, 0, k0]) if (k0, k1) != (0, nz) else img_hu
+            s_in = os.path.join(work_dir, "_ai_input.nii.gz")
+            s_out = os.path.join(work_dir, "_ai_labels.nii.gz")
+            sitk.WriteImage(sub, s_in)
             try:
-                os.remove(p_)
-            except OSError:
-                pass
-    if lab.GetSize() != img_hu.GetSize() or not np.allclose(lab.GetSpacing(), img_hu.GetSpacing(), atol=1e-3):
-        lab = sitk.Resample(lab, img_hu, sitk.Transform(), sitk.sitkNearestNeighbor, 0)
-    arr = sitk.GetArrayFromImage(lab)
-    for p in (nii_in, nii_out):
+                ok, why = _run_totalsegmentator(s_in, s_out, fast=fast, split=False)
+                if not ok:
+                    raise RuntimeError(why)
+                lab = sitk.ReadImage(s_out)
+                if lab.GetSize() != sub.GetSize() or not np.allclose(lab.GetSpacing(), sub.GetSpacing(), atol=1e-3):
+                    lab = sitk.Resample(lab, sub, sitk.Transform(), sitk.sitkNearestNeighbor, 0)
+                return sitk.GetArrayFromImage(lab).astype(np.uint16)
+            finally:
+                for p_ in (s_in, s_out):
+                    try:
+                        os.remove(p_)
+                    except OSError:
+                        pass
+        return run_piece
+
+    note = ""
+    fast = (quality == "fast")
+    log = lambda m: say("  " + m)
+    try:
+        arr, pinfo = aipieces.label_in_pieces(img_hu.GetSize(), img_hu.GetSpacing(), fast, run_piece_for(fast),
+                                              min_pieces=min_chunks if (not fast or test_fast) else 1, log=log)
+    except RuntimeError as e:
+        if fast:
+            raise RuntimeError("AI labelling failed: %s" % e)
+        note = "full-resolution AI did not fit even in the smallest pieces (%s); retried in fast mode, as the app does" % e
+        say("  " + note)
+        quality, fast = "fast", True
         try:
-            os.remove(p)
-        except OSError:
-            pass
-    names = TS_MAP["total"]
+            arr, pinfo = aipieces.label_in_pieces(img_hu.GetSize(), img_hu.GetSpacing(), True, run_piece_for(True),
+                                                  min_pieces=min_chunks if test_fast else 1, log=log)
+        except RuntimeError as e2:
+            raise RuntimeError("AI labelling failed: %s" % e2)
     seam_info = None
-    if split:
-        seam_info = repair_seams(img_hu, arr, names, work_dir, fast=test_fast)
+    if pinfo["pieces"] > 1:
+        seam_info = dict(pinfo)
+        seam_info["seam_z_mm"] = [round(float(img_hu.TransformContinuousIndexToPhysicalPoint((0.0, 0.0, c - 0.5))[2]), 1)
+                                  for c in pinfo["cut_slices"]]
+        seam_info["tries"] = pinfo["failed_tries"]
         if test_fast:
             seam_info["test_mode_fast_ai"] = True
+    elif pinfo["failed_tries"]:
+        note = (note + "; " if note else "") + "AI tries that failed first: " + "; ".join(pinfo["failed_tries"])
+    names = TS_MAP["total"]
     present = set(int(v) for v in np.unique(arr) if v)
     groups = {}
     for vid in sorted(present):
@@ -332,79 +355,18 @@ def ai_labels(img_hu, work_dir, quality, split=False):
             groups.setdefault("lung_union", []).append(vid)
         elif cls in naming.ENHANCING_ORGANS:
             groups.setdefault("organ_union", []).append(vid)
-    out = np.zeros(arr.shape, np.uint16)
+    # each AI class belongs to exactly one group, so a look-up table gives the same result as painting the groups
+    # one by one, with one pass over the scan and no extra full-size masks
+    lut = np.zeros(int(arr.max()) + 1, np.uint16)
     cmap = {}
     for k, cls in enumerate(sorted(groups, key=lambda g: (not g.endswith("_union"), g))):
-        out[np.isin(arr, groups[cls])] = k + 1
+        lut[groups[cls]] = k + 1
         cmap[k + 1] = cls
+    out = lut[arr]
     del arr
     lab_img = sitk.GetImageFromArray(out)
     lab_img.CopyInformation(img_hu)
-    return lab_img, cmap, quality, note, split, seam_info
-
-
-def repair_seams(img_hu, arr, names, work_dir, fast=False):
-    """For each join of the 3-chunk AI run: run the AI again on a slab of the scan centred on the join (the join is
-    then in the middle, with SEAM_SLAB_HALF_MM of scan above and below it), and put the slab's labels in place of
-    the chunked labels within SEAM_ZONE_HALF_MM of the join. The slab is part of the same scan on the same grid, so
-    it drops straight back in. Also measures how many labels the repair changed (= how much the join mattered)."""
-    import SimpleITK as sitk
-    from vesselpath import naming
-    nz = img_hu.GetSize()[2]
-    zk = np.array([img_hu.TransformContinuousIndexToPhysicalPoint((0.0, 0.0, float(k)))[2] for k in range(nz)])
-    vessel_ids = [i for i, n in names.items() if n in naming.TS_VESSELS]
-    info = {"seam_z_mm": [], "per_join": []}
-    for zs in seam_planes_z(img_hu):
-        info["seam_z_mm"].append(round(float(zs), 1))
-        slab = np.nonzero(np.abs(zk - zs) <= SEAM_SLAB_HALF_MM)[0]
-        zone = np.nonzero(np.abs(zk - zs) <= SEAM_ZONE_HALF_MM)[0]
-        rec = {"z_mm": round(float(zs), 1), "slab_slices": int(len(slab)), "zone_slices": int(len(zone))}
-        if len(slab) < 8 or len(zone) == 0:
-            rec["result"] = "skipped (scan too short here)"
-            info["per_join"].append(rec)
-            continue
-        k0, k1 = int(slab.min()), int(slab.max()) + 1
-        sub = sitk.RegionOfInterest(img_hu, [img_hu.GetSize()[0], img_hu.GetSize()[1], k1 - k0], [0, 0, k0])
-        s_in = os.path.join(work_dir, "_ai_slab_input.nii.gz")
-        s_out = os.path.join(work_dir, "_ai_slab_labels.nii.gz")
-        sitk.WriteImage(sub, s_in)
-        say("  AI: repairing the join at z = %.0f mm (slab of %d slices)" % (zs, k1 - k0))
-        ok, why = _run_totalsegmentator(s_in, s_out, fast=fast, split=False)
-        if ok:
-            sl = sitk.ReadImage(s_out)
-            if sl.GetSize() != sub.GetSize():
-                sl = sitk.Resample(sl, sub, sitk.Transform(), sitk.sitkNearestNeighbor, 0)
-            sa = sitk.GetArrayFromImage(sl)
-            new = sa[zone - k0]
-            old = arr[zone]
-            fg = (old > 0) | (new > 0)
-            vs = np.isin(old, vessel_ids) | np.isin(new, vessel_ids)
-            rec.update({"result": "repaired",
-                        "labelled_voxels_changed_share": round(float(np.mean(old[fg] != new[fg])) if fg.any() else 0.0, 5),
-                        "vessel_voxels_changed_share": round(float(np.mean(old[vs] != new[vs])) if vs.any() else 0.0, 5)})
-            arr[zone] = new
-        else:
-            rec["result"] = "slab AI run failed (%s) - chunked labels kept" % why
-        for p_ in (s_in, s_out):
-            try:
-                os.remove(p_)
-            except OSError:
-                pass
-        info["per_join"].append(rec)
-    return info
-
-
-def seam_planes_z(img, ts_spacing=1.5):
-    """Where TotalSegmentator's 3-chunk mode joins its parts: it resamples the scan to 1.5 mm, cuts the
-    head-to-foot axis into thirds and keeps the middle of each part (20-voxel = 30 mm overlap on each side).
-    Returns the two seam positions as patient z (mm, LPS/RAS share z)."""
-    size = img.GetSize()
-    sp = img.GetSpacing()
-    zs = [img.TransformContinuousIndexToPhysicalPoint((0.0, 0.0, k))[2] for k in (-0.5, size[2] - 0.5)]
-    zmin, zmax = min(zs), max(zs)
-    n_rsp = int(round(size[2] * sp[2] / ts_spacing))
-    third = n_rsp // 3
-    return [zmin + (zmax - zmin) * (third / n_rsp), zmin + (zmax - zmin) * (2 * third / n_rsp)]
+    return lab_img, cmap, quality, note, seam_info is not None, seam_info
 
 
 # --------------------------------------------------------------------------------------- picture
@@ -451,7 +413,7 @@ def run(scan_path, seg_path, out_dir, engine, ai="normal", big_mode="auto", reus
     import SimpleITK as sitk
     from scipy import ndimage as ndi
     from scipy.spatial import cKDTree
-    from vesselpath import case as vcase, checks, surface as vsurf
+    from vesselpath import case as vcase, checks, surface as vsurf, segment as vseg
 
     os.makedirs(out_dir, exist_ok=True)
     CASE_NAME = os.path.basename(scan_path).replace(".nrrd", "")
@@ -475,10 +437,15 @@ def run(scan_path, seg_path, out_dir, engine, ai="normal", big_mode="auto", reus
         a = sitk.GetArrayViewFromImage(raw)
         samp = np.asarray(a[::3, ::7, ::7], dtype=np.float32)
         p5, p50 = float(np.percentile(samp, 5)), float(np.percentile(samp, 50))
-        offset = 1024 if p5 > -200 else 0
+        # stored as HU + 1024?  Judged by fat, which every body scan has: true HU puts it near -100, shifted values
+        # near +920 (the old rule, 5th percentile above -200, was fooled by the -2000 border outside the scan circle)
+        fat_true = float(np.mean((samp >= -150) & (samp <= -50)))
+        fat_shift = float(np.mean((samp >= 874) & (samp <= 974)))
+        offset = 1024 if (fat_shift > 0.01 and fat_shift > 3.0 * fat_true) else 0
         R["scan"] = {"size_xyz": list(raw.GetSize()), "spacing_xyz_mm": [round(s, 4) for s in raw.GetSpacing()],
                      "slice_thickness_mm": round(raw.GetSpacing()[2], 3), "stored_type": raw.GetPixelIDTypeAsString(),
                      "stored_value_p5": round(p5, 1), "stored_value_median": round(p50, 1),
+                     "fat_range_share_true_hu": round(fat_true, 4), "fat_range_share_shifted": round(fat_shift, 4),
                      "hu_offset_removed": offset}
         if offset:
             hu = (np.asarray(a, dtype=np.int32) - offset).clip(-32768, 32767).astype(np.int16)
@@ -535,6 +502,32 @@ def run(scan_path, seg_path, out_dir, engine, ai="normal", big_mode="auto", reus
         del lab, edt, sub
 
     # ---------------------------------------------------------------- VesselPath, exactly as the app runs it
+    def refuse(e_, when):
+        """VesselPath refused the scan (e.g. no contrast): record why, with an independent measurement of the blood
+        brightness inside the expert's outline, and stop - a correct refusal, not a crash."""
+        av = sitk.GetArrayViewFromImage(img)
+        core = ndi.binary_erosion(E, iterations=2)
+        core = core if core.sum() > 100 else E
+        ring = ndi.binary_dilation(E, iterations=12) & ~ndi.binary_dilation(E, iterations=6)
+        tis = np.asarray(av[ring], np.float32)
+        tis = tis[(tis > -50) & (tis < 120)]
+        R["refused"] = {"reason": str(e_), "when": when,
+                        "blood_in_expert_outline_hu": round(float(np.median(np.asarray(av[core], np.float32))), 1),
+                        "soft_tissue_near_it_hu": round(float(np.median(tis)), 1) if tis.size else None}
+        R["status"] = "refused"
+        R["scoring_version"] = SCORING_VERSION
+        R["time_min"] = dict(STEP_TIMES)
+        R["peak_memory_gb"] = peak_memory_gb()
+        say("  VesselPath refused this scan (%s): %s" % (when, e_))
+        return R
+
+    with Step("quick scan check before the AI (as the app does)"):
+        try:
+            R["precheck"] = {k: round(float(v), 4) for k, v in vseg.precheck_scan(img, [click], "CT").items()}
+        except Exception as e_:  # noqa: BLE001
+            if type(e_).__name__ != "ScanNotSuitable":
+                raise
+            return refuse(e_, "in the quick check before the AI step")
     captured = {}
     orig_blur = vsurf.correct_for_blur
 
@@ -551,24 +544,59 @@ def run(scan_path, seg_path, out_dir, engine, ai="normal", big_mode="auto", reus
     ai_split = False
     if ai != "off":
         with Step("AI labels (TotalSegmentator, as in the app)"):
+            inf = None
             if reuse_ai:
-                # re-scoring: take the AI result of an earlier run of this same case
-                with open(os.path.join(reuse_ai, "ai_info.json"), encoding="utf-8") as f_:
-                    inf = json.load(f_)
+                # what the earlier run used: its ai_info.json, or (older runs) the AI part of its report
+                import glob as _glob
+                olds = sorted(_glob.glob(os.path.join(reuse_ai, "report_v*.json")), key=os.path.getmtime)
+                olds += [p_ for p_ in [os.path.join(reuse_ai, "report.json")] if os.path.exists(p_)]
+                R_old = {}
+                if olds:
+                    try:
+                        with open(olds[-1], encoding="utf-8") as f_:
+                            R_old = json.load(f_)
+                    except Exception:  # noqa: BLE001
+                        R_old = {}
+                prev_off = (R_old.get("scan") or {}).get("hu_offset_removed")
+                try:
+                    with open(os.path.join(reuse_ai, "ai_info.json"), encoding="utf-8") as f_:
+                        inf = json.load(f_)
+                except Exception:  # noqa: BLE001
+                    a_old = R_old.get("ai") or {}
+                    inf = ({"cmap": a_old["label_values"], "quality": a_old.get("quality"), "note": a_old.get("note", ""),
+                            "split": int(a_old.get("chunks", 1) or 1) > 1, "seam_info": None}
+                           if a_old.get("label_values") and a_old.get("quality") else None)
+                if inf is None or not os.path.exists(os.path.join(reuse_ai, "ai_labels.nrrd")):
+                    R["notes"].append("earlier AI labels not re-used: their record is missing - the AI was run again")
+                    reuse_ai = None
+                elif inf.get("split") and not inf.get("seam_info"):
+                    # only if the earlier run read the scan the same way (CT number offset) and did not use the
+                    # old 3-chunk method
+                    R["notes"].append("earlier AI labels not re-used: they were made with the old 3-chunk method - "
+                                      "the AI was run again in memory-sized pieces")
+                    reuse_ai = None
+                elif prev_off is None or int(prev_off) != int(R["scan"]["hu_offset_removed"]):
+                    R["notes"].append("earlier AI labels not re-used: that run read the CT numbers differently "
+                                      "(offset %s, now %s) - the AI was run again" % (prev_off, R["scan"]["hu_offset_removed"]))
+                    reuse_ai = None
+                if reuse_ai is None:
+                    say("  " + R["notes"][-1])
+            if reuse_ai:
+                # re-scoring: take the AI result of an earlier run of this same case (same AI, same scan)
                 lab_img = sitk.ReadImage(os.path.join(reuse_ai, "ai_labels.nrrd"))
-                if lab_img.GetSize() != img.GetSize():
+                if lab_img.GetSize() != img.GetSize() or not np.allclose(lab_img.GetOrigin(), img.GetOrigin(), atol=1e-3):
                     lab_img = sitk.Resample(lab_img, img, sitk.Transform(), sitk.sitkNearestNeighbor, 0)
                 cmap = {int(k): v for k, v in inf["cmap"].items()}
                 q_used, ai_note, ai_split, seam_info = inf["quality"], inf.get("note", ""), inf["split"], inf.get("seam_info")
-                R["notes"].append("AI labels re-used from %s" % reuse_ai)
+                R["notes"].append("AI labels re-used from the earlier run of this case (same AI, same scan)")
+                say("  " + R["notes"][-1])
             else:
-                lab_img, cmap, q_used, ai_note, ai_split, seam_info = ai_labels(img, out_dir, ai,
-                                                                                split=R["scan"]["big_scan_mode"])
+                lab_img, cmap, q_used, ai_note, ai_split, seam_info = ai_labels(img, out_dir, ai, min_chunks=MIN_CHUNKS)
             c.set_labels(lab_img, cmap, fast=(q_used == "fast"))
             if q_used == "fast":
                 bone_margin = 2.0                             # the app raises the bone margin in fast mode
             R["ai"].update({"quality": q_used, "classes": len(cmap), "note": ai_note,
-                            "chunks": 3 if ai_split else 1,
+                            "chunks": (seam_info or {}).get("pieces", 1) if ai_split else 1,
                             "vessel_classes": sorted(v for v in cmap.values() if not v.endswith("_union"))})
             if ai_note:
                 R["notes"].append(ai_note)
@@ -579,20 +607,27 @@ def run(scan_path, seg_path, out_dir, engine, ai="normal", big_mode="auto", reus
             R["ai"]["label_values"] = {str(k): v for k, v in cmap.items()}
     seam_zone_of = None
     if ai_split:
-        seams = seam_planes_z(img)
+        seams = list((seam_info or {}).get("seam_z_mm") or [])
         SEAM_HALF_MM = SEAM_ZONE_HALF_MM
 
         def seam_zone_of(z, _s=seams):
             z = np.asarray(z, float)
             return np.any([np.abs(z - zs) <= SEAM_HALF_MM for zs in _s], axis=0)
         R["seam_check"] = {"seam_z_mm": [round(z, 1) for z in seams], "zone_half_width_mm": SEAM_HALF_MM,
-                           "how": "AI in 3 chunks; each join re-labelled from a separate AI run on a slab centred on it; "
-                                  "accuracy inside the +-30 mm zones is compared with accuracy elsewhere in the same scan",
-                           "repair": seam_info}
+                           "how": ("AI in %d pieces cut along the slices, each labelled with %.0f mm of extra scan above "
+                                   "and below the part kept; accuracy inside the +-%.0f mm zones around the cuts is "
+                                   "compared with accuracy elsewhere in the same scan"
+                                   % ((seam_info or {}).get("pieces", 0), (seam_info or {}).get("context_mm", 80.0), SEAM_HALF_MM)),
+                           "pieces": seam_info}
     with Step("scan check"):
         chk = c.run_scan_check()
     with Step("finding vessels"):
-        c.find_vessels(seeds=[click], bone_margin_mm=bone_margin)
+        try:
+            c.find_vessels(seeds=[click], bone_margin_mm=bone_margin)
+        except Exception as e_:  # noqa: BLE001
+            if type(e_).__name__ != "ScanNotSuitable":
+                raise
+            return refuse(e_, "when finding the vessels")
     with Step("3D model + network + blur correction"):
         c.build_model()
     vsurf.correct_for_blur = orig_blur
@@ -853,6 +888,23 @@ def mm(x):
     return "-" if x is None else "%+.2f mm" % x
 
 
+def write_refused_text(R, path):
+    s, rf = R["scan"], R["refused"]
+    L = ["VesselPath accuracy test - AVT case %s" % R["case"], "=" * 72,
+         "Scan:   %d x %d x %d voxels, %.2f x %.2f mm in-plane, slices %.2f mm apart%s"
+         % (tuple(s["size_xyz"]) + tuple(s["spacing_xyz_mm"]) + (", CT values had +1024 removed (file unchanged)"
+                                                                  if s["hu_offset_removed"] else "",)),
+         "Expert outline: %.1f ml" % R["expert"]["volume_ml"], "",
+         "RESULT: VesselPath REFUSED this scan %s (a correct refusal, not a crash). Its message:"
+         % rf.get("when", ""), "",
+         "   " + rf["reason"], "",
+         "Independent check (measured here, not by VesselPath): blood inside the expert's outline %s HU, soft tissue "
+         "around it %s HU." % (rf["blood_in_expert_outline_hu"], rf["soft_tissue_near_it_hu"]),
+         "This case is counted separately in the summary, not in the accuracy figures."]
+    with open(path, "w", encoding="utf-8") as f:
+        f.write("\n".join(L) + "\n")
+
+
 def write_text(R, path):
     L = []
     add = L.append
@@ -949,14 +1001,12 @@ def write_text(R, path):
                 % (100 * bc["kept_share"], bc.get("vessel_voxels_on_cut_sides", -1),
                    "(good: nothing was cut)" if bc.get("vessel_voxels_on_cut_sides", 1) == 0 else "(CHECK overview.png)"))
         if sc:
-            add("   AI ran in 3 chunks joined at z = %s mm." % ", ".join("%.0f" % z for z in sc["seam_z_mm"]))
-            for j in ((sc.get("repair") or {}).get("per_join") or []):
-                if j.get("result") == "repaired":
-                    add("   join at z = %.0f mm re-labelled from a slab centred on it: %.2f%% of labelled voxels and %.2f%% "
-                        "of vessel-labelled voxels changed" % (j["z_mm"], 100 * j["labelled_voxels_changed_share"],
-                                                               100 * j["vessel_voxels_changed_share"]))
-                else:
-                    add("   join at z = %.0f mm: %s" % (j["z_mm"], j.get("result")))
+            pz = sc.get("pieces") or {}
+            add("   AI ran in %s pieces (%.1f GB free at the start), cut at z = %s mm; each piece saw %.0f mm of extra "
+                "scan above and below the part kept." % (pz.get("pieces", "?"), pz.get("free_memory_gb_at_start") or float("nan"),
+                                                         ", ".join("%.0f" % z for z in sc["seam_z_mm"]), pz.get("context_mm", 80.0)))
+            for t in pz.get("tries") or []:
+                add("   (earlier try: %s)" % t)
             add("   Accuracy within +-%.0f mm of the joins compared with the rest of the scan:" % sc["zone_half_width_mm"])
             iz, oz = sc.get("inside_zones", {}), sc.get("outside_zones", {})
             add("   %-22s %12s %12s" % ("", "near joins", "elsewhere"))
@@ -1002,14 +1052,20 @@ def main():
                                                        "addon", "VesselPath"))
     ap.add_argument("--reuse-ai", default=None, help=argparse.SUPPRESS)
     ap.add_argument("--big-mode", choices=["auto", "on", "off"], default="auto",
-                    help="body crop + AI in 3 chunks: auto (scans over %d million voxels), on, off" % (BIG_SCAN_VOXELS // 10**6))
+                    help="crop to the body first: auto (scans over %d million voxels), on, off" % (BIG_SCAN_VOXELS // 10**6))
+    ap.add_argument("--min-chunks", type=int, default=1, help=argparse.SUPPRESS)
     ap.add_argument("--ai", choices=["normal", "fast", "off"], default="normal",
                     help="AI labels like the app: normal (default; falls back to fast), fast, or off")
     a = ap.parse_args()
+    global MIN_CHUNKS
+    MIN_CHUNKS = max(1, a.min_chunks)
     os.makedirs(a.out, exist_ok=True)
+    keep_ai = bool(a.reuse_ai) and os.path.abspath(a.reuse_ai) == os.path.abspath(a.out)
     for old in ("report.json", "report.txt", "failed.json", "vesselpath.log", "_ai_input.nii.gz", "_ai_labels.nii.gz",
                 "_ai_slab_input.nii.gz", "_ai_slab_labels.nii.gz", "ai_info.json",
                 "ai_labels.nrrd", "overview.png"):
+        if keep_ai and old in ("ai_info.json", "ai_labels.nrrd"):
+            continue                      # about to be re-used (and rewritten after this run)
         p = os.path.join(a.out, old)
         if os.path.exists(p):
             os.remove(p)
@@ -1021,10 +1077,10 @@ def main():
     except Exception as e:  # noqa: BLE001
         R = {"case": CASE_NAME, "status": "failed", "reason": "%s: %s" % (type(e).__name__, e),
              "traceback": traceback.format_exc()[-4000:], "time_min": dict(STEP_TIMES), "peak_memory_gb": peak_memory_gb()}
-    if R.get("status") == "ok":
+    if R.get("status") in ("ok", "refused"):
         with open(os.path.join(a.out, "report.json"), "w", encoding="utf-8") as f:
             json.dump(R, f, indent=1, default=_js)
-        write_text(R, os.path.join(a.out, "report.txt"))
+        (write_text if R["status"] == "ok" else write_refused_text)(R, os.path.join(a.out, "report.txt"))
         say("REPORT WRITTEN: " + os.path.join(a.out, "report.txt"))
         return 0
     with open(os.path.join(a.out, "failed.json"), "w", encoding="utf-8") as f:

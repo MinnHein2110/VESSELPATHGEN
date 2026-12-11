@@ -20,7 +20,8 @@ import sys
 import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-SCORING_VERSION = 2      # reports made with an older scoring are run again
+SCORING_VERSION = 3      # reports made with an older scoring are run again (3: engine fixes of 2026-12-11 -
+                         # shifted CT numbers, refusals, fainter dye, crossing triangles; AI in memory-sized pieces)
 GROUPS = ("Dongyang", "KiTS", "Rider")
 
 
@@ -124,13 +125,16 @@ def _rng(xs):
 
 
 def make_summary(cases, res_dir):
-    rows, failed, pending = [], [], []
+    rows, failed, pending, refused = [], [], [], []
     for c in cases:
         out = os.path.join(res_dir, c["group"], c["case"])
         rj, fj = os.path.join(out, "report.json"), os.path.join(out, "failed.json")
         if os.path.exists(rj):
             with open(rj, encoding="utf-8") as f:
                 R = json.load(f)
+            if R.get("status") == "refused":
+                refused.append((c, R.get("refused") or {}))
+                continue
             wf = R.get("wall_final") or {}
             wb = R.get("wall_before_blur_correction") or {}
             row = {"group": c["group"], "case": c["case"], "slice_mm": c["slice_mm"],
@@ -162,9 +166,7 @@ def make_summary(cases, res_dir):
                    "big_mode": bool(_g(R, "scan", "big_scan_mode")),
                    "body_crop_kept": _g(R, "scan", "body_crop", "kept_share"),
                    "crop_cut_vessel_voxels": _g(R, "scan", "body_crop", "vessel_voxels_on_cut_sides"),
-                   "seam_vessel_labels_changed_max": (max([j.get("vessel_voxels_changed_share", 0) for j in
-                                                         (_g(R, "seam_check", "repair", "per_join") or [])] or [None])
-                                                    if _g(R, "seam_check") else None),
+                   "ai_pieces": _g(R, "ai", "chunks"),
                    "found_near_joins": _g(R, "seam_check", "inside_zones", "found_share"),
                    "found_elsewhere": _g(R, "seam_check", "outside_zones", "found_share"),
                    "wall_near_joins_mm": _g(R, "wall_final", "seam_zone_sideways", "median_mm"),
@@ -187,6 +189,8 @@ def make_summary(cases, res_dir):
             w.writerow(dict(r, status="ok"))
         for c, why in failed:
             w.writerow({"group": c["group"], "case": c["case"], "status": "failed: " + why})
+        for c, rf in refused:
+            w.writerow({"group": c["group"], "case": c["case"], "status": "refused by VesselPath: " + rf.get("reason", "")[:200]})
         for c in pending:
             w.writerow({"group": c["group"], "case": c["case"], "status": "not run yet"})
 
@@ -200,8 +204,8 @@ def make_summary(cases, res_dir):
     add = L.append
     add("VesselPath accuracy test on the AVT dataset - SUMMARY")
     add("=" * 100)
-    add("Updated %s.  Cases: %d done, %d failed, %d not run yet (of %d)."
-        % (now(), len(rows), len(failed), len(pending), len(cases)))
+    add("Updated %s.  Cases: %d done, %d refused by VesselPath, %d failed, %d not run yet (of %d)."
+        % (now(), len(rows), len(refused), len(failed), len(pending), len(cases)))
     add("Each case: VesselPath ran with the app's default settings (AI labels on) and ONE click in the aorta; its")
     add("geometry was compared with the expert outline.")
     add("Wall offset + = VesselPath's wall outside the expert's (vessel drawn wider). Wall numbers are")
@@ -255,17 +259,16 @@ def make_summary(cases, res_dir):
             % (wt, len(rows), _med([r["crossing_pairs"] for r in rows]), _rng([r["crossing_pairs"] for r in rows])[1]))
         big = [r for r in rows if r.get("big_mode")]
         if big:
-            add("BIG-SCAN MODE (%d cases: body crop + AI in 3 chunks with repaired joins)" % len(big))
-            add("   %-10s %6s %8s %10s %12s %12s %12s %12s" % ("case", "kept", "cutVes", "seamAIchg", "found@join",
-                                                              "found else", "wall@join", "wall else"))
+            add("BIG-SCAN MODE (%d cases: body crop; AI cut into as many pieces as the free memory needed)" % len(big))
+            add("   %-10s %6s %8s %8s %12s %12s %12s %12s" % ("case", "kept", "cutVes", "AIpieces", "found@join",
+                                                             "found else", "wall@join", "wall else"))
             for r in big:
-                add("   %-10s %6s %8s %10s %12s %12s %12s %12s" % (
-                    r["case"][:10], pc(r["body_crop_kept"]), r["crop_cut_vessel_voxels"],
-                    "-" if r["seam_vessel_labels_changed_max"] is None else "%.2f%%" % (100 * r["seam_vessel_labels_changed_max"]),
+                add("   %-10s %6s %8s %8s %12s %12s %12s %12s" % (
+                    r["case"][:10], pc(r["body_crop_kept"]), r["crop_cut_vessel_voxels"], r.get("ai_pieces") or "-",
                     pc(r["found_near_joins"]), pc(r["found_elsewhere"]), mmv(r["wall_near_joins_mm"]),
                     mmv(r["wall_elsewhere_mm"])))
-            add("   seamAIchg = share of vessel-labelled voxels the join repair changed; cutVes = vessel voxels on the")
-            add("   crop's cut sides (0 = nothing cut). Direct check on finished cases: AVT_results_seamcheck\\SEAM_CHECK_REPORT.txt")
+            add("   cutVes = vessel voxels on the crop's cut sides (0 = nothing cut). Direct check on finished cases:")
+            add("   AVT_results_seamcheck\\SEAM_CHECK_REPORT.txt")
             add("")
         add("TIME: median %.1f min per case (max %.1f); peak memory median %s GB (max %s)"
             % (_med([r["minutes"] for r in rows]), _rng([r["minutes"] for r in rows])[1],
@@ -283,6 +286,13 @@ def make_summary(cases, res_dir):
                 mmv(r["wall_median_mm"]), pc(r["wall_within_1mm"]),
                 mmv(r["wall_before_blur_median_mm"]), "yes" if r["watertight"] else "NO", r["crossing_pairs"],
                 r["ai_quality"], r["minutes"] or 0) + ("  yes" if r.get("big_mode") else ""))
+    if refused:
+        add("")
+        add("REFUSED BY VESSELPATH (counted apart from the accuracy figures above)")
+        for c, rf in refused:
+            add("   %s %s: blood inside the expert outline %s HU, tissue around it %s HU. VesselPath: %s"
+                % (c["group"], c["case"], rf.get("blood_in_expert_outline_hu"), rf.get("soft_tissue_near_it_hu"),
+                   (rf.get("reason") or "")[:160]))
     if failed:
         add("")
         add("FAILED CASES")
@@ -333,6 +343,8 @@ def main():
                 old_version = 0
             if old_version >= SCORING_VERSION:
                 continue
+            todo.append(c)                     # an older result: always run again with the current version
+            continue
         if os.path.exists(os.path.join(out, "failed.json")) and not a.retry_failed:
             continue
         todo.append(c)
@@ -357,9 +369,39 @@ def main():
             print("\n[%s] case %d of %d: %s %s  (%.0f million voxels, %.1f mm slices)%s"
                   % (now(), i, len(todo), c["group"], c["case"], c["voxels"] / 1e6, c["slice_mm"], eta), flush=True)
             t = time.time()
+            # an earlier result of this case is kept beside the new one (never deleted), so a run that fails or is
+            # stopped half-way does not leave the old numbers looking like new ones
+            reuse = None
+            old_rj = os.path.join(out, "report.json")
+            R0 = {}
+            if os.path.exists(old_rj):
+                try:
+                    with open(old_rj, encoding="utf-8") as f:
+                        R0 = json.load(f)
+                except Exception:  # noqa: BLE001
+                    R0 = {}
+                os.replace(old_rj, os.path.join(out, "report_v%s.json" % R0.get("scoring_version", 1)))
+                for nm in ("report.txt", "overview.png"):
+                    if os.path.exists(os.path.join(out, nm)):
+                        os.replace(os.path.join(out, nm), os.path.join(out, nm.replace(".", "_v%s." % R0.get("scoring_version", 1))))
+            else:
+                # an earlier run of this version was stopped half-way: the older result was already set aside
+                for pj in sorted(glob.glob(os.path.join(out, "report_v*.json")), key=os.path.getmtime)[-1:]:
+                    try:
+                        with open(pj, encoding="utf-8") as f:
+                            R0 = json.load(f)
+                    except Exception:  # noqa: BLE001
+                        R0 = {}
+                # the AI labels of a good earlier full-resolution run are re-used (same AI, same scan, same result);
+                # avt_case checks that the scan was read the same way (CT number offset) and otherwise runs the AI again
+                if (a.ai != "off" and R0.get("status") == "ok" and (R0.get("ai") or {}).get("quality") == "normal"
+                        and os.path.exists(os.path.join(out, "ai_labels.nrrd"))):
+                    reuse = out
+            if os.path.exists(os.path.join(out, "failed.json")):
+                os.replace(os.path.join(out, "failed.json"), os.path.join(out, "failed_before.json"))
             with open(os.path.join(out, "run_log.txt"), "w", encoding="utf-8") as log:
                 cmd = [a.python, os.path.join(HERE, "avt_case.py"), c["scan"], c["outline"], out,
-                       "--engine", a.engine, "--ai", a.ai]
+                       "--engine", a.engine, "--ai", a.ai] + (["--reuse-ai", reuse] if reuse else [])
                 p = subprocess.Popen(cmd, stdout=log, stderr=subprocess.STDOUT, start_new_session=(os.name != "nt"))
                 try:
                     code = p.wait(timeout=a.max_hours_per_case * 3600)
@@ -373,12 +415,16 @@ def main():
             if os.path.exists(os.path.join(out, "report.json")):
                 with open(os.path.join(out, "report.json"), encoding="utf-8") as f:
                     R = json.load(f)
-                o, w = R["overlap"], R["wall_final"]["sideways_walls"]
-                print("   done in %.1f min: found %.0f%%, Dice %.3f, wall %+.2f mm, %d missed stretch(es)"
-                      % (secs / 60, 100 * o["found_share_of_outline"], o["dice_within_10mm"], w.get("median_mm", 0.0),
-                         o["missed_pieces_count"]), flush=True)
-                done_vox += c["voxels"]
-                done_s += secs
+                if R.get("status") == "refused":
+                    print("   VesselPath refused this scan after %.1f min (correct refusal, not a crash): %s"
+                          % (secs / 60, (R.get("refused") or {}).get("reason", "")[:200]), flush=True)
+                else:
+                    o, w = R["overlap"], R["wall_final"]["sideways_walls"]
+                    print("   done in %.1f min: found %.0f%%, Dice %.3f, wall %+.2f mm, %d missed stretch(es)"
+                          % (secs / 60, 100 * o["found_share_of_outline"], o["dice_within_10mm"], w.get("median_mm", 0.0),
+                             o["missed_pieces_count"]), flush=True)
+                    done_vox += c["voxels"]
+                    done_s += secs
             else:
                 if not os.path.exists(os.path.join(out, "failed.json")):
                     why = ("took longer than %.0f h" % a.max_hours_per_case if code == "timeout" else
