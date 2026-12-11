@@ -338,7 +338,14 @@ def main():
         if os.path.exists(os.path.join(out, "report.json")):
             try:
                 with open(os.path.join(out, "report.json"), encoding="utf-8") as f:
-                    old_version = json.load(f).get("scoring_version", 1)
+                    R_ = json.load(f)
+                old_version = R_.get("scoring_version", 1)
+                # reports made on 2026-12-11 by the version-3 code still carried the number 2 (avt_case.py was not
+                # updated with it); they are recognised by the quick scan check that only version 3 records
+                if old_version == 2 and ("precheck" in R_ or "when" in (R_.get("refused") or {})):
+                    R_["scoring_version"] = old_version = 3
+                    with open(os.path.join(out, "report.json"), "w", encoding="utf-8") as f:
+                        json.dump(R_, f, indent=1)
             except Exception:  # noqa: BLE001
                 old_version = 0
             if old_version >= SCORING_VERSION:
@@ -380,10 +387,15 @@ def main():
                         R0 = json.load(f)
                 except Exception:  # noqa: BLE001
                     R0 = {}
-                os.replace(old_rj, os.path.join(out, "report_v%s.json" % R0.get("scoring_version", 1)))
+                tag = "v%s" % R0.get("scoring_version", 1)
+                k_ = 2
+                while os.path.exists(os.path.join(out, "report_%s.json" % tag)):    # never write over an older one
+                    tag = "v%s_%d" % (R0.get("scoring_version", 1), k_)
+                    k_ += 1
+                os.replace(old_rj, os.path.join(out, "report_%s.json" % tag))
                 for nm in ("report.txt", "overview.png"):
                     if os.path.exists(os.path.join(out, nm)):
-                        os.replace(os.path.join(out, nm), os.path.join(out, nm.replace(".", "_v%s." % R0.get("scoring_version", 1))))
+                        os.replace(os.path.join(out, nm), os.path.join(out, nm.replace(".", "_%s." % tag)))
             else:
                 # an earlier run of this version was stopped half-way: the older result was already set aside
                 for pj in sorted(glob.glob(os.path.join(out, "report_v*.json")), key=os.path.getmtime)[-1:]:
@@ -392,11 +404,11 @@ def main():
                             R0 = json.load(f)
                     except Exception:  # noqa: BLE001
                         R0 = {}
-                # the AI labels of a good earlier full-resolution run are re-used (same AI, same scan, same result);
-                # avt_case checks that the scan was read the same way (CT number offset) and otherwise runs the AI again
-                if (a.ai != "off" and R0.get("status") == "ok" and (R0.get("ai") or {}).get("quality") == "normal"
-                        and os.path.exists(os.path.join(out, "ai_labels.nrrd"))):
-                    reuse = out
+            # the AI labels of a good earlier full-resolution run are re-used (same AI, same scan, same result);
+            # avt_case checks that the scan was read the same way (CT number offset) and otherwise runs the AI again
+            if (a.ai != "off" and R0.get("status") == "ok" and (R0.get("ai") or {}).get("quality") == "normal"
+                    and os.path.exists(os.path.join(out, "ai_labels.nrrd"))):
+                reuse = out
             if os.path.exists(os.path.join(out, "failed.json")):
                 os.replace(os.path.join(out, "failed.json"), os.path.join(out, "failed_before.json"))
             with open(os.path.join(out, "run_log.txt"), "w", encoding="utf-8") as log:

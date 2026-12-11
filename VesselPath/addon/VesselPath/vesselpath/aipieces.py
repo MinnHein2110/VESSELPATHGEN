@@ -8,9 +8,9 @@ kept parts are put back in order: every slice of the scan is labelled exactly on
 How many pieces: before the AI starts, the free memory is read and the scan is cut into pieces short enough for
 it - one piece (the whole scan at once, exactly as before) on a computer with enough memory.  The memory a piece
 needs grows with its length (kept part + extra scan on both sides), so if a piece still fails (runs out of
-memory) the next try uses pieces HALF as long, and so on down to 80 mm.  The extra scan around each piece stays
-80 mm as long as possible; only pieces shorter than 180 mm get less (down to 30 mm), and the kept part is never
-shorter than MIN_CORE_MM.  Only when even the shortest pieces fail does the caller fall back to the fast AI.
+memory) the next try uses pieces HALF as long, and so on down to 80 mm.  The extra scan around each piece is
+80 mm when the piece is long enough; shorter pieces get a third of their length on each side (at least 30 mm), so
+at least a third of every piece is kept, and the kept part is never shorter than MIN_CORE_MM.  Only when even the shortest pieces fail does the caller fall back to the fast AI.
 Shorter pieces take longer in total (each piece also labels its extra scan): time is traded for memory.
 
 Nothing here changes the scan: pieces are read-only views of it, and only labels are written.
@@ -25,7 +25,10 @@ import numpy as np
 
 CONTEXT_STEPS_MM = (80.0, 50.0, 30.0)   # extra scan above and below each piece; reduced only as a last resort
 MIN_CORE_MM = 20.0                      # shortest kept part of a piece
-GB_BASE, GB_PER_MVOX = 1.5, 0.35        # AI memory: base + per million voxels at the AI's own resolution
+# AI memory: base + per million voxels at the AI's own resolution. Measured on a 16 GB laptop: whole scans of up to
+# about 42 million voxels (at 1.5 mm) ran at full resolution, 45-48 million ran out of memory; 0.15 GB per million
+# still leaves a margin. If the estimate is too high or too low, the halving below corrects it.
+GB_BASE, GB_PER_MVOX = 1.5, 0.15
 RESERVE_GB = 1.5                        # kept free for the program itself and the operating system
 
 RULE = ("The AI labelling ran in pieces cut along the scan's slices, as short as the free memory needed. Each piece "
@@ -91,7 +94,9 @@ def _pieces_for_length(length_mm: float, piece_mm: float) -> Tuple[int, float]:
     """(number of pieces, extra scan mm) for pieces at most piece_mm long."""
     if piece_mm >= length_mm:
         return 1, 0.0
-    ctx = float(math.floor(min(CONTEXT_STEPS_MM[0], max(CONTEXT_STEPS_MM[-1], (piece_mm - MIN_CORE_MM) / 2.0))))
+    # extra scan: 80 mm when the piece is long enough, otherwise a third of the piece on each side (at least 30 mm),
+    # so at least a third of every piece is kept - very short kept parts would multiply the number of pieces
+    ctx = float(math.floor(min(CONTEXT_STEPS_MM[0], max(CONTEXT_STEPS_MM[-1], piece_mm / 3.0))))
     core = max(piece_mm - 2.0 * ctx, MIN_CORE_MM)
     return max(2, int(math.ceil(length_mm / core - 1e-6))), ctx
 

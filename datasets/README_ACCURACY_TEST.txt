@@ -68,12 +68,14 @@ BIG SCANS (over 60 million voxels) - "RETRY BIG CASES.bat"
   2. AI in memory-sized pieces (every case, not only big ones - and the app does the same, with the same code):
      before the AI starts, VesselPath reads how much memory is free and cuts the scan head-to-foot into pieces
      short enough for it (one piece - the whole scan at once - when it fits, as on a bigger computer). Each piece
-     is labelled with extra scan above and below the part that is kept (80 mm), so no kept voxel sits at a cut
-     and the AI always sees the anatomy around it; the kept parts are put back together, every slice labelled
-     exactly once. If a piece still runs out of memory, the next try uses pieces HALF as long, and again, down
-     to the shortest pieces (20 mm kept + 30 mm extra on each side). The 80 mm of extra scan is kept as long as
-     the pieces allow. Only if even the shortest pieces fail does it fall back to the fast AI. Shorter pieces
-     take longer (each piece also labels its extra scan) - time is traded for memory.
+     is labelled with extra scan above and below the part that is kept (80 mm, or a third of the piece on each
+     side for short pieces), so no kept voxel sits at a cut and the AI always sees the anatomy around it; the
+     kept parts are put back together, every slice labelled exactly once. If a piece still runs out of memory,
+     the next try uses pieces HALF as long, and again, down to the shortest pieces (20 mm kept + 30 mm extra on
+     each side). Only if even the shortest pieces fail does it fall back to the fast AI. Shorter pieces take
+     longer (each piece also labels its extra scan) - time is traded for memory. The memory estimate comes from
+     this laptop's earlier runs (whole scans of up to about 42 million voxels at 1.5 mm worked); closing other
+     programs, or restarting first, means fewer pieces and a faster run.
      Check: the report lists the pieces and where they were cut, and compares accuracy within +-30 mm of the
      cuts with accuracy in the rest of the same scan.
      (This replaces the earlier "3 chunks + seam repair": a fixed 3 chunks was too few when little memory was
