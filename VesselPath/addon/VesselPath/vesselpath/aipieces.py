@@ -5,8 +5,10 @@ slices into pieces.  Each piece is labelled together with extra scan above and b
 middle part (the core) is kept, so no kept voxel sits at a cut and the AI always sees the anatomy around it.  The
 kept parts are put back in order: every slice of the scan is labelled exactly once, by one piece.
 
-How many pieces: before the AI starts, the free memory is read and the scan is cut into pieces short enough for
-it - one piece (the whole scan at once, exactly as before) on a computer with enough memory.  The memory a piece
+How many pieces: the first try is the whole scan at once, exactly as before - unless the free memory is far too
+small for it by a rough estimate, then pieces twice as long as the estimate allows.  (Each piece costs the AI's
+start-up of several minutes, and a try that does not fit fails within a minute or two, so trying big first is
+quicker than cutting too finely.)  The memory a piece
 needs grows with its length (kept part + extra scan on both sides), so if a piece still fails (runs out of
 memory) the next try uses pieces HALF as long, and so on down to 80 mm.  The extra scan around each piece is
 80 mm when the piece is long enough; shorter pieces get a third of their length on each side (at least 30 mm), so
@@ -30,6 +32,7 @@ MIN_CORE_MM = 20.0                      # shortest kept part of a piece
 # still leaves a margin. If the estimate is too high or too low, the halving below corrects it.
 GB_BASE, GB_PER_MVOX = 1.5, 0.15
 RESERVE_GB = 1.5                        # kept free for the program itself and the operating system
+OPTIMISM = 4.0                          # first try: the whole scan if it is at most 4x what the estimate allows
 
 RULE = ("The AI labelling ran in pieces cut along the scan's slices, as short as the free memory needed. Each piece "
         "was labelled with extra scan above and below it and only its middle part was kept, so no kept voxel sits "
@@ -121,7 +124,10 @@ def schedule(size_xyz: Sequence[int], spacing_xyz: Sequence[float], fast: bool, 
     nz, sz = int(size_xyz[2]), float(spacing_xyz[2])
     length = nz * sz
     shortest = MIN_CORE_MM + 2.0 * CONTEXT_STEPS_MM[-1]
-    piece = estimated_piece_mm(size_xyz, spacing_xyz, fast, free_gb)
+    est = estimated_piece_mm(size_xyz, spacing_xyz, fast, free_gb)
+    # every piece costs the AI's start-up (several minutes), and a try that does not fit fails within a minute or
+    # two, so the first try is the whole scan unless the estimate says it is far too big (then twice the estimate)
+    piece = length if length <= OPTIMISM * est else OPTIMISM / 2.0 * est
     if min_pieces > 1:
         piece = min(piece, length / min_pieces + 2.0 * CONTEXT_STEPS_MM[0])
     piece = max(piece, shortest)
