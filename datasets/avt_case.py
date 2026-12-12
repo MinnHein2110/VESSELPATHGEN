@@ -723,6 +723,11 @@ def run(scan_path, seg_path, out_dir, engine, ai="normal", big_mode="auto", reus
             "vesselpath_pieces_within_10mm": int(n_v_region),
             "other_vessels_found_not_scored_ml": round(float(V.sum() - (Vb & region).sum()) * vox / 1000.0, 1),
         }
+        if lab_img is not None:
+            try:
+                R["aorta_tree_only"] = aorta_tree_scores(V, E, la, cmap, sp)
+            except Exception as e_:  # noqa: BLE001 - an extra score must never cost the case
+                R["notes"].append("aorta-tree score not computed: %s" % e_)
         if seam_zone_of is not None:
             # patient z of every slice of the comparison box -> seam-zone slices
             zc = np.array([img.TransformContinuousIndexToPhysicalPoint((0.0, 0.0, float(k)))[2]
@@ -905,6 +910,51 @@ def write_refused_text(R, path):
         f.write("\n".join(L) + "\n")
 
 
+AORTA_TREE_MM = 15.0   # rule fixed in advance (2026-12-12, before any score with it was seen in this test run):
+                       # the AI's main arteries plus the first 15 mm of their branches
+
+
+def aorta_tree_scores(V, E, la, cmap, sp, tree_mm=AORTA_TREE_MM):
+    """'Aorta tree only' score. What the experts outline in AVT is the aorta tree; VesselPath models every connected
+    vessel. So VesselPath's vessels are cut down to the aorta tree by a rule fixed in advance, WITHOUT looking at the
+    expert outline: keep its vessels within 15 mm of what the AI labels as main arteries (its 'systemic artery'
+    classes: aorta, brachiocephalic trunk, carotid, subclavian, iliac arteries ...), and drop what the AI labels as
+    veins, heart or lungs. That part is compared with the outline over the whole scan (Dice, as the challenges score).
+    The AI's own main-artery labels are scored the same way, for comparison. V, E, la: arrays on the same grid."""
+    import SimpleITK as sitk
+    from vesselpath import naming as vnaming
+    kind = lambda v: vnaming.TS_VESSELS[v][1] if v in vnaming.TS_VESSELS else None
+    main = [k for k, v in cmap.items() if kind(v) == "systemic artery"]
+    other = [k for k, v in cmap.items() if v in ("heart", "lung_union") or kind(v) not in (None, "systemic artery", "unknown")]
+    A = np.isin(la, main)
+    if not A.any():
+        return None
+    N = np.isin(la, other)
+    U_ = V | A
+    zz, yy, xx = [np.nonzero(U_.any(axis=ax))[0] for ax in ((1, 2), (0, 2), (0, 1))]
+    del U_
+    m = np.ceil((tree_mm + 2.0) / np.asarray(sp)).astype(int)
+    box = (slice(max(zz[0] - m[0], 0), zz[-1] + m[0] + 1), slice(max(yy[0] - m[1], 0), yy[-1] + m[1] + 1),
+           slice(max(xx[0] - m[2], 0), xx[-1] + m[2] + 1))
+    a_img = sitk.GetImageFromArray(A[box].astype(np.uint8))
+    a_img.SetSpacing(tuple(float(v) for v in np.asarray(sp)[::-1]))
+    D = sitk.GetArrayFromImage(sitk.SignedMaurerDistanceMap(a_img, insideIsPositive=False, squaredDistance=False,
+                                                            useImageSpacing=True))
+    T = np.zeros(V.shape, bool)
+    T[box] = V[box] & (D <= tree_mm) & ~N[box]
+    del D
+    nE = int(E.sum())
+    vox = float(np.prod(sp)) / 1000.0
+    tE, aE = int((T & E).sum()), int((A & E).sum())
+    return {"rule": "VesselPath's vessels within %.0f mm of the AI's main arteries (%s), minus what the AI labels as "
+                    "veins, heart or lungs; chosen without the expert outline, fixed in advance; Dice over the whole scan"
+                    % (tree_mm, ", ".join(sorted(cmap[k] for k in main))),
+            "dice": round(2.0 * tE / max(int(T.sum()) + nE, 1), 4), "found_share": round(tE / max(nE, 1), 4),
+            "kept_ml": round(int(T.sum()) * vox, 1), "all_vessels_dice": round(2.0 * int((V & E).sum()) / max(int(V.sum()) + nE, 1), 4),
+            "ai_main_arteries_dice": round(2.0 * aE / max(int(A.sum()) + nE, 1), 4),
+            "ai_main_arteries_found_share": round(aE / max(nE, 1), 4)}
+
+
 def write_text(R, path):
     L = []
     add = L.append
@@ -934,6 +984,15 @@ def write_text(R, path):
         add("   overlap (Dice), arteries only:  %.3f   (veins/heart/lung vessels the AI recognised next to the tree"
             % o["dice_arteries_within_10mm"])
         add("                                           are not counted as errors - the experts outlined arteries only)")
+    at = R.get("aorta_tree_only")
+    if at:
+        add("   aorta tree only (whole scan):   %.3f overlap, %s found  - VesselPath's vessels within 15 mm of the AI's"
+            % (at["dice"], pct(at["found_share"])))
+        add("                                   main arteries, minus AI veins/heart/lungs (rule fixed in advance, outline")
+        add("                                   not used). Same way: all VesselPath vessels %.3f; the AI's own main"
+            % at["all_vessels_dice"])
+        add("                                   arteries %.3f (found %s)." % (at["ai_main_arteries_dice"],
+                                                                         pct(at["ai_main_arteries_found_share"])))
     add("   VesselPath pieces touching the tree: %d   (1 = the outlined tree is one connected model)"
         % o["vesselpath_pieces_within_10mm"])
     add("   missed stretches:               %d  (%.2f ml missed in total; %.2f ml of that is only a thin wall layer)"

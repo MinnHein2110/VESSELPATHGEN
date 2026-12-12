@@ -142,6 +142,9 @@ def make_summary(cases, res_dir):
                    "found_share": _g(R, "overlap", "found_share_of_outline"),
                    "dice": _g(R, "overlap", "dice_within_10mm"),
                    "dice_arteries": _g(R, "overlap", "dice_arteries_within_10mm"),
+                   "dice_aorta_tree_whole_scan": _g(R, "aorta_tree_only", "dice"),
+                   "dice_all_vessels_whole_scan": _g(R, "aorta_tree_only", "all_vessels_dice"),
+                   "dice_ai_main_arteries_whole_scan": _g(R, "aorta_tree_only", "ai_main_arteries_dice"),
                    "missed_stretches": _g(R, "overlap", "missed_pieces_count"),
                    "missed_ml": _g(R, "overlap", "missed_ml"),
                    "extra_near_tree_ml": _g(R, "overlap", "extra_within_10mm_ml"),
@@ -226,6 +229,11 @@ def make_summary(cases, res_dir):
             if da:
                 add("   overlap, arteries only:    median %.3f (range %.3f to %.3f)  (recognised veins not counted)"
                     % (_med(da), min(da), max(da)))
+            dt = [r["dice_aorta_tree_whole_scan"] for r in rs if r.get("dice_aorta_tree_whole_scan") is not None]
+            if dt:
+                dai = [r["dice_ai_main_arteries_whole_scan"] for r in rs if r.get("dice_ai_main_arteries_whole_scan") is not None]
+                add("   aorta tree only, whole scan: median %.3f (range %.3f to %.3f); the AI alone: median %.3f"
+                    % (_med(dt), min(dt), max(dt), _med(dai) if dai else float("nan")))
             add("   wall offset:               median %s mm (range %s to %s mm); %s of wall within 1 mm (median)"
                 % (mmv(_med(w_)), mmv(_rng(w_)[0]), mmv(_rng(w_)[1]), pc(_med(w1))))
             add("   missed stretches per case: median %s; cases with none: %d; cases with one next to the heart: %d"
@@ -275,13 +283,15 @@ def make_summary(cases, res_dir):
                _med([r["peak_memory_gb"] for r in rows]), _rng([r["peak_memory_gb"] for r in rows])[1]))
         add("")
         add("PER CASE")
-        add("%-9s %-10s %5s %6s %6s %6s %6s %7s %8s %8s %8s %6s %6s %6s %5s" % (
-            "group", "case", "slice", "found", "dice", "dArt", "missed", "xOther", "wall", "w<1mm", "noBlur", "water",
-            "cross", "AI", "min") + "  big")
+        add("%-9s %-10s %5s %6s %6s %6s %6s %6s %7s %8s %8s %8s %6s %6s %6s %5s" % (
+            "group", "case", "slice", "found", "dice", "dArt", "dTree", "missed", "xOther", "wall", "w<1mm", "noBlur",
+            "water", "cross", "AI", "min") + "  big")
         for r in rows:
-            add("%-9s %-10s %5.1f %6s %6.3f %6s %6s %7.1f %8s %8s %8s %6s %6s %6s %5.0f" % (
+            add("%-9s %-10s %5.1f %6s %6.3f %6s %6s %6s %7.1f %8s %8s %8s %6s %6s %6s %5.0f" % (
                 r["group"], r["case"][:10], r["slice_mm"], pc(r["found_share"]), r["dice"],
-                "-" if r.get("dice_arteries") is None else "%.3f" % r["dice_arteries"], r["missed_stretches"],
+                "-" if r.get("dice_arteries") is None else "%.3f" % r["dice_arteries"],
+                "-" if r.get("dice_aorta_tree_whole_scan") is None else "%.3f" % r["dice_aorta_tree_whole_scan"],
+                r["missed_stretches"],
                 r["extra_other_ml"] if r.get("extra_other_ml") is not None else r["extra_near_tree_ml"],
                 mmv(r["wall_median_mm"]), pc(r["wall_within_1mm"]),
                 mmv(r["wall_before_blur_median_mm"]), "yes" if r["watertight"] else "NO", r["crossing_pairs"],
@@ -326,6 +336,12 @@ def main():
         print("No AVT cases found in %s" % a.data)
         return 1
     os.makedirs(a.results, exist_ok=True)
+    # finished cases scored before the 'aorta tree only' score existed get it from their saved files (quick)
+    try:
+        subprocess.run([a.python, os.path.join(HERE, "add_aorta_tree_scores.py"), "--results", a.results,
+                        "--data", a.data, "--engine", a.engine], timeout=3600)
+    except Exception as e:  # noqa: BLE001 - an extra score must never stop the test
+        print("(aorta-tree scores for earlier cases not added: %s)" % e)
     if a.summary_only:
         make_summary(cases, a.results)
         print("Summary written to %s" % os.path.join(a.results, "SUMMARY_REPORT.txt"))

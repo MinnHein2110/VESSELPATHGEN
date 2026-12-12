@@ -22,7 +22,17 @@ WHAT IT DOES FOR EACH CASE
   3. VesselPath's quick scan check, exactly as the app now does before the AI step: if the CT numbers look
      shifted, or the blood at the click is less than 40 HU brighter than the tissue around it (no contrast dye),
      VesselPath refuses the scan with a plain message. The case is then written down as "refused" (counted
-     separately, not in the accuracy figures) - see SCANS VESSELPATH REFUSES below.
+     separately, not in the accuracy figures) - see "AORTA TREE ONLY" SCORE (added 2026-12-12)
+  The experts outlined the aorta tree; VesselPath models every connected vessel (about 3 times more volume), so
+  a whole-scan overlap counts all of its other vessels as errors. For a comparison closer to how the challenges
+  score, each report also gives an "aorta tree only" overlap over the whole scan. The part of VesselPath's model
+  that is kept is chosen by a rule fixed in advance, WITHOUT the expert outline: its vessels within 15 mm of what
+  the AI labels as main arteries (aorta, brachiocephalic trunk, carotid, subclavian and iliac arteries), minus what
+  the AI labels as veins, heart or lungs. The AI's own main-artery labels are scored the same way, for comparison.
+  Cases finished before this score existed get it from their saved files (add_aorta_tree_scores.py, run by the
+  test automatically when it starts).
+
+SCANS VESSELPATH REFUSES below.
      Then it runs the AI labels (TotalSegmentator, on your GPU) and VesselPath with the app's default settings,
      exactly like the simple panel with "Use the AI labels" ticked: vessels -> 3D model -> network -> blur
      correction. If the full-resolution AI run fails (e.g. not enough GPU memory), it retries in fast mode,
