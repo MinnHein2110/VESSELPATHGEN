@@ -473,12 +473,28 @@ class _SurfaceDepth:
     """Signed distance to the 3D surface, fast: > 0 inside the vessel, < 0 outside.
 
     Magnitude = distance to the nearest of a dense set of surface samples; sign from that sample's outward normal.
-    (Checked against VTK's exact signed distance on a sphere in the self-test.)"""
+    (Checked against VTK's exact signed distance on a sphere in the self-test.)
+    The dense set holds many exact copies of the same point (an edge midpoint is made once by each of its two
+    triangles, with the same normal).  Each position is kept once, with its number of copies in .mult: distances and
+    signs are exactly the same, the look-ups are faster and the memory smaller."""
 
     def __init__(self, surface, iso: float):
         from scipy.spatial import cKDTree
 
-        self.S, self.N = _dense_surface_points(surface, iso, with_normals=True)
+        S, N = _dense_surface_points(surface, iso, with_normals=True)
+        S = np.ascontiguousarray(S)
+        u, first, cnt = np.unique(S.view(np.dtype((np.void, S.dtype.itemsize * 3))).ravel(),
+                                  return_index=True, return_counts=True)
+        del u
+        first.sort(kind="stable")              # keep the samples in their original order (first copy of each)
+        self.S, self.N = S[first], N[first]
+        del S, N
+        # number of copies of each kept sample (copies share position AND normal, checked in the self-test)
+        Sv = self.S.view(np.dtype((np.void, self.S.dtype.itemsize * 3))).ravel()
+        order = np.argsort(Sv, kind="stable")
+        self.mult = np.empty(len(self.S), np.int64)
+        self.mult[order] = cnt
+        del Sv, order
         self.tree = cKDTree(self.S)
 
     def __call__(self, X: np.ndarray) -> np.ndarray:
@@ -518,17 +534,35 @@ def _ramp(n: int, s: np.ndarray, fixed_a: bool, fixed_b: bool, L: float) -> np.n
     return w
 
 
+_BATCH_QUERIES = 1_000_000   # surface look-ups per batch (speed and memory only: any value gives the same result)
+
+
+def _depth_batched(depth, X, batch: int = _BATCH_QUERIES):
+    """depth(X) in large batches: the same values as one call, with bounded memory and all CPU cores busy."""
+    X = np.asarray(X, float)
+    if len(X) <= batch:
+        return depth(X)
+    out = np.empty(len(X))
+    for a in range(0, len(X), batch):
+        heartbeat.tick()
+        out[a:a + batch] = depth(X[a:a + batch])
+    return out
+
+
 def centre_centrelines(g: VesselGraph, depth: "_SurfaceDepth", iso: float, step: float):
     """Move every centreline point toward the centre of the largest sphere that fits inside the surface.
 
     The search runs in the plane across the vessel and only ever moves a point deeper INSIDE the surface (signed
     distance, so a point near or outside the wall moves inward, never further out).  The shifts are then smoothed
     along the vessel (in wide vessels the centre is flat-topped and independent points would zig-zag), and the line
-    gets a light smoothing that removes the voxel staircase - otherwise lengths and bend radii are biased."""
+    gets a light smoothing that removes the voxel staircase - otherwise lengths and bend radii are biased.
+
+    All vessel pieces are handled together, so the surface look-ups run in large batches instead of a few hundred at
+    a time (on big networks that was most of the run time).  Every piece gets exactly the same calculation as before."""
     from scipy import ndimage as ndi
 
+    items = []
     for e in g.edges.values():
-        heartbeat.tick()
         P0 = e.pts.copy()
         n = len(P0)
         if n < 3:
@@ -538,41 +572,85 @@ def centre_centrelines(g: VesselGraph, depth: "_SurfaceDepth", iso: float, step:
         r_est = np.maximum(np.asarray(e.radius, float), iso)
         T = _tangents(ndi.gaussian_filter1d(P0, max(1.0, 1.0 / h), axis=0, mode="nearest"))
         U, V = _frame(T)
-        best, bd = P0.copy(), depth(P0)
-        for frac, k in ((0.6, 9), (0.15, 7)):
-            rs = np.clip(frac * r_est, 0.35 * iso, 4.0)
-            g1 = np.linspace(-1.0, 1.0, k)
-            ga, gb = np.meshgrid(g1, g1)
-            ga, gb = ga.ravel(), gb.ravel()
-            cand = best[:, None, :] + rs[:, None, None] * (ga[None, :, None] * U[:, None, :] + gb[None, :, None] * V[:, None, :])
-            d = depth(cand.reshape(-1, 3)).reshape(n, -1)
-            j = np.argmax(d, axis=1)
-            nb, nd = cand[np.arange(n), j], d[np.arange(n), j]
-            up = nd > bd + 1e-6
-            best[up], bd[up] = nb[up], nd[up]
+        items.append({"e": e, "P0": P0, "n": n, "s": s, "h": h, "r": r_est, "U": U, "V": V})
+    if not items:
+        return
+    heartbeat.tick()
+    bd_all = _depth_batched(depth, np.concatenate([it["P0"] for it in items]))
+    o = 0
+    for it in items:
+        it["best"] = it["P0"].copy()
+        it["bd"] = bd_all[o:o + it["n"]].copy()
+        o += it["n"]
+    del bd_all
+    for frac, k in ((0.6, 9), (0.15, 7)):
+        g1 = np.linspace(-1.0, 1.0, k)
+        ga, gb = np.meshgrid(g1, g1)
+        ga, gb = ga.ravel(), gb.ravel()
+        kk = len(ga)
+        i0 = 0
+        while i0 < len(items):
+            group, tot = [], 0
+            while i0 < len(items) and (not group or tot + items[i0]["n"] * kk <= _BATCH_QUERIES):
+                group.append(items[i0])
+                tot += items[i0]["n"] * kk
+                i0 += 1
+            cands = []
+            for it in group:
+                rs = np.clip(frac * it["r"], 0.35 * iso, 4.0)
+                cand = it["best"][:, None, :] + rs[:, None, None] * (ga[None, :, None] * it["U"][:, None, :]
+                                                                     + gb[None, :, None] * it["V"][:, None, :])
+                cands.append(cand)
+            heartbeat.tick()
+            dall = depth(np.concatenate([c.reshape(-1, 3) for c in cands]))
+            o = 0
+            for it, cand in zip(group, cands):
+                n = it["n"]
+                d = dall[o:o + n * kk].reshape(n, -1)
+                o += n * kk
+                j = np.argmax(d, axis=1)
+                nb, nd = cand[np.arange(n), j], d[np.arange(n), j]
+                up = nd > it["bd"] + 1e-6
+                it["best"][up], it["bd"][up] = nb[up], nd[up]
+            del cands, dall
+    for it in items:
+        e, P0, n, s, h = it["e"], it["P0"], it["n"], it["s"], it["h"]
         fa, fb = g.nodes[e.a].kind == "junction", g.nodes[e.b].kind == "junction"
-        rmed = float(np.median(r_est))
+        rmed = float(np.median(it["r"]))
         w = _ramp(n, s, fa, fb, max(rmed, 2 * iso))
-        sh = ndi.gaussian_filter1d(best - P0, max(1.0, 0.5 * rmed / h), axis=0, mode="nearest") * w[:, None]
-        P1 = P0 + sh
-        d1 = depth(P1)
-        worse = (d1 < 0.8 * bd) & (w > 0.999)
+        sh = ndi.gaussian_filter1d(it["best"] - P0, max(1.0, 0.5 * rmed / h), axis=0, mode="nearest") * w[:, None]
+        it.update(fa=fa, fb=fb, rmed=rmed, w=w, P1=P0 + sh)
+    heartbeat.tick()
+    d1_all = _depth_batched(depth, np.concatenate([it["P1"] for it in items]))
+    o = 0
+    for it in items:
+        n, h, w, P1, best = it["n"], it["h"], it["w"], it["P1"], it["best"]
+        d1 = d1_all[o:o + n]
+        o += n
+        worse = (d1 < 0.8 * it["bd"]) & (w > 0.999)
         P1[worse] = best[worse]
         # light smoothing of the line itself (keeps junction ends exactly in place)
-        sig = float(np.clip(0.5 * rmed, 0.6, 2.0)) / h
+        sig = float(np.clip(0.5 * it["rmed"], 0.6, 2.0)) / h
         P2 = P1 + (ndi.gaussian_filter1d(P1, sig, axis=0, mode="nearest") - P1) * w[:, None]
-        if not fa:
+        if not it["fa"]:
             P2[0] = P1[0]
-        if not fb:
+        if not it["fb"]:
             P2[-1] = P1[-1]
-        d2 = depth(P2)
-        back = (d2 < 0) & (d1 >= 0)
+        it["P2"], it["d1"] = P2, d1
+    heartbeat.tick()
+    d2_all = _depth_batched(depth, np.concatenate([it["P2"] for it in items]))
+    o = 0
+    for it in items:
+        n, P0, P1, P2 = it["n"], it["P0"], it["P1"], it["P2"]
+        d2 = d2_all[o:o + n]
+        o += n
+        back = (d2 < 0) & (it["d1"] >= 0)
         P2[back] = P1[back]
-        if fa:
+        if it["fa"]:
             P2[0] = P0[0]
-        if fb:
+        if it["fb"]:
             P2[-1] = P0[-1]
-        e.pts, e.radius = _resample(P2, step, r_est)
+        it["e"].pts, it["e"].radius = _resample(P2, step, it["r"])
 
 
 _SLICE_CELL_DIV = 24.0  # slice radius / cell size in _SliceCells (speed only; any value gives the same result)
@@ -644,7 +722,9 @@ def set_radius_from_surface(g: VesselGraph, surface, iso: float = 0.5, max_shift
        radius       = area-equivalent radius of the cross-section (RMS of the wall distance in 24 directions),
        wall_coverage= share of the 24 directions that hit this vessel's wall (low at branch openings),
        outside      = True where the centreline still lies outside the surface (thin/irregular spots) - these
-                      points get their radius from their neighbours and are left out of minimum/maximum values."""
+                      points get their radius from their neighbours and are left out of minimum/maximum values.
+    The surface samples are used once each with their number of copies as a weight (see _SurfaceDepth): the same
+    averages as counting every copy."""
     import vtk
 
     depth = _SurfaceDepth(surface, iso)
@@ -656,14 +736,18 @@ def set_radius_from_surface(g: VesselGraph, surface, iso: float = 0.5, max_shift
     cid = vtk.reference(0)
     sid = vtk.reference(0)
     d2 = vtk.reference(0.0)
-    tree, S = depth.tree, depth.S
+    tree, S, W = depth.tree, depth.S, depth.mult.astype(np.float64)
     slab = max(0.5 * iso, 0.3)
     nsec = 24
     cells = _SliceCells(S, slab)
+    edges = [e for e in g.edges.values() if len(e.pts)]
+    sd_all = _depth_batched(depth, np.concatenate([e.pts for e in edges])) if edges else np.zeros(0)
     n_out = n_all = 0
-    for e in g.edges.values():
+    o = 0
+    for e in edges:
         n = len(e.pts)
-        sd = depth(e.pts)
+        sd = sd_all[o:o + n]
+        o += n
         out = sd < 0
         rmis = np.empty(n)
         heartbeat.tick()
@@ -686,23 +770,27 @@ def set_radius_from_surface(g: VesselGraph, surface, iso: float = 0.5, max_shift
                 # Fast path (same result): only the points of the thin slice across the vessel are used below, and
                 # all of them lie inside the search ball; so take the surface points of the grid cells that the
                 # slice passes through instead of every point in the ball (in the aorta ~50x fewer)
-                X = S[cells.disc(e.pts[i], U[i], V[i], r_keep, slab)] - e.pts[i]
+                j = cells.disc(e.pts[i], U[i], V[i], r_keep, slab)
+                X = S[j] - e.pts[i]
                 ax = X @ T[i]
-                X = X[np.abs(ax) < slab]
+                ins = np.abs(ax) < slab
+                X, w = X[ins], W[j[ins]]
                 u = X @ U[i]
                 v = X @ V[i]
                 rho = np.hypot(u, v)
                 keep = rho < r_keep
-                if int(keep.sum()) >= 6:
-                    u, v, rho = u[keep], v[keep], rho[keep]
+                if w[keep].sum() >= 6:
+                    u, v, rho, w = u[keep], v[keep], rho[keep], w[keep]
                     k = np.floor((np.arctan2(v, u) + np.pi) / (2 * np.pi) * nsec).astype(int) % nsec
                 else:
                     u = None                              # too few points in the slice: use the full search below
             if u is None:
-                X = S[tree.query_ball_point(e.pts[i], reach[i], return_sorted=True)] - e.pts[i]
+                j = np.asarray(tree.query_ball_point(e.pts[i], reach[i], return_sorted=True), np.int64)
+                X = S[j] - e.pts[i]
                 ax = X @ T[i]
-                X = X[np.abs(ax) < slab]
-                if len(X) < 6:
+                ins = np.abs(ax) < slab
+                X, w = X[ins], W[j[ins]]
+                if w.sum() < 6:
                     req[i], cov[i] = rmis[i], 0.0
                     continue
                 u = X @ U[i]
@@ -710,16 +798,16 @@ def set_radius_from_surface(g: VesselGraph, surface, iso: float = 0.5, max_shift
                 rho = np.hypot(u, v)
                 k = np.floor((np.arctan2(v, u) + np.pi) / (2 * np.pi) * nsec).astype(int) % nsec
                 keep = rho < r_keep                       # flattened sections up to ~2.5:1 are still measured
-                k, rho = k[keep], rho[keep]
+                k, rho, w = k[keep], rho[keep], w[keep]
             if not len(rho):
                 req[i], cov[i] = rmis[i], 0.0
                 continue
             near = np.full(nsec, np.inf)
             np.minimum.at(near, k, rho)
             own = rho <= near[k] + max(0.5 * iso, 0.15 * rmis[i])   # this vessel's wall only, not a neighbour behind it
-            cnt = np.bincount(k[own], minlength=nsec)
+            cnt = np.bincount(k[own], weights=w[own], minlength=nsec)
             ok = cnt > 0
-            secmean = np.bincount(k[own], weights=rho[own], minlength=nsec)[ok] / cnt[ok]
+            secmean = np.bincount(k[own], weights=rho[own] * w[own], minlength=nsec)[ok] / cnt[ok]
             cov[i] = ok.mean()
             req[i] = float(np.sqrt(np.mean(secmean ** 2))) if ok.any() else rmis[i]
         if out.any() and not out.all():                # outside points: take values from inside neighbours
