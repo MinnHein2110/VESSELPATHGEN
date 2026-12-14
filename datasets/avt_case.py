@@ -23,7 +23,7 @@ import traceback
 
 import numpy as np
 
-SCORING_VERSION = 3          # must match run_avt_test.py
+SCORING_VERSION = 4          # must match run_avt_test.py
 BIG_SCAN_VOXELS = 60_000_000      # above this: crop the scan to the body first (only air and table left out)
 SEAM_ZONE_HALF_MM = 30.0          # accuracy within this distance of a chunk join is reported separately
 # the AI runs in memory-sized pieces with VesselPath's own code (vesselpath/aipieces.py, also used by the app)

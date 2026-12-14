@@ -20,7 +20,9 @@ import sys
 import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-SCORING_VERSION = 3      # reports made with an older scoring are run again (3: engine fixes of 2026-12-11 -
+SCORING_VERSION = 4      # reports made with an older scoring are run again (4: engine changes of 2026-12-14 -
+                         # noise-aware vessel finding, lung rule, dissection second channel, faster sizing;
+                         # 3: engine fixes of 2026-12-11 -
                          # shifted CT numbers, refusals, fainter dye, crossing triangles; AI in memory-sized pieces)
 GROUPS = ("Dongyang", "KiTS", "Rider")
 
