@@ -57,6 +57,30 @@ GREY_MAX_VOXELS = 200e6   # bigger vessel regions use the voxel-face method (mem
 ISO_MAX_VOXELS = 80e6     # cube-voxel upsampling of thick slices only up to this size - never coarser than the scan
 
 
+def _slab_touching_different_labels(arr: np.ndarray, n_labels: int, footprint=None, size: int = 3,
+                                    slab_voxels: int = 20_000_000) -> np.ndarray:
+    """True at voxels whose neighbourhood contains >= 2 distinct non-zero labels (1..n_labels), computed in z-slabs."""
+    from scipy import ndimage as ndi
+
+    nz = arr.shape[0]
+    step = max(2, int(slab_voxels // max(1, arr.shape[1] * arr.shape[2])))
+    out = np.zeros(arr.shape, bool)
+    empty_as = int(n_labels) + 1
+    kw = {"footprint": footprint} if footprint is not None else {"size": size}
+    for z0 in range(0, nz, step):
+        z1 = min(nz, z0 + step)
+        a0, a1 = max(0, z0 - 1), min(nz, z1 + 1)
+        blk = arr[a0:a1]
+        sl_mid = slice(z0 - a0, z0 - a0 + (z1 - z0))
+        mx = ndi.maximum_filter(blk, **kw)[sl_mid]
+        b2 = blk.copy()
+        b2[b2 == 0] = empty_as
+        mn = ndi.minimum_filter(b2, **kw)[sl_mid]
+        out[z0:z1] = (mx > 0) & (mn <= n_labels) & (mx != mn)
+        del b2, mx, mn
+    return out
+
+
 def _same_grid(a, b, tol: float = 1e-3) -> bool:
     return (tuple(a.GetSize()) == tuple(b.GetSize())
             and np.allclose(a.GetSpacing(), b.GetSpacing(), rtol=0, atol=tol)
@@ -171,10 +195,7 @@ def mask_to_surface(mask_img, smoothing_iterations: int = 20, passband: Optional
 
         comp_lab, n_comp = ndi.label(am, structure=st26)
         if n_comp > 1:           # keep separate pieces separate (e.g. an artery and a vein after their bridge is cut)
-            dmax = ndi.maximum_filter(comp_lab, size=3)
-            dmin = ndi.minimum_filter(np.where(comp_lab > 0, comp_lab, n_comp + 1), size=3)
-            sep_excl = (~am) & (dmax > 0) & (dmin <= n_comp) & (dmax != dmin)
-            del dmax, dmin
+            sep_excl = (~am) & _slab_touching_different_labels(comp_lab, n_comp, size=3)
         else:
             sep_excl = np.zeros_like(am)
         del comp_lab
@@ -204,13 +225,19 @@ def mask_to_surface(mask_img, smoothing_iterations: int = 20, passband: Optional
         # thin parts of the mask that touch only at a corner or an edge are connected in the mask; a wall at the
         # half-way brightness would leave them as loose beads.  A voxel between two such parts of the SAME piece
         # is lifted just above the edge so the wall joins them as the mask does (never between separate pieces).
-        lab6, n6 = ndi.label(am, structure=ndi.generate_binary_structure(3, 1))
+        cross = ndi.generate_binary_structure(3, 1)
+        lab6, n6 = ndi.label(am, structure=cross)
         if n6 > max(n_comp, 1):
-            mx6 = ndi.maximum_filter(lab6, size=3)
-            mn6 = ndi.minimum_filter(np.where(lab6 > 0, lab6, n6 + 1), size=3)
-            link = (~am) & (mx6 > 0) & (mn6 <= n6) & (mx6 != mn6) & ~hard_excl & ~sep_excl
-            F[link] = np.maximum(F[link], 0.5 * margin)
-            del mx6, mn6, link
+            edge_link = (~am) & _slab_touching_different_labels(lab6, n6, footprint=cross) & ~hard_excl & ~sep_excl
+            F[edge_link] = np.maximum(F[edge_link], 0.25 * margin)
+            lab6b, n6b = ndi.label(am | edge_link, structure=cross)
+            del edge_link
+            if n6b > max(n_comp, 1):
+                corner_link = ((~am) & _slab_touching_different_labels(lab6b, n6b, size=3)
+                               & ~hard_excl & ~sep_excl)
+                F[corner_link] = np.maximum(F[corner_link], 0.25 * margin)
+                del corner_link
+            del lab6b
         del hard_excl, dark_in, lab6
 
         sp = np.array(crop_i.GetSpacing(), float)

@@ -63,6 +63,11 @@ MUSCLE_CLASSES = ("muscle_union", "autochthon_left", "autochthon_right", "iliops
 ENHANCING_ORGANS = ("organ_union", "spleen", "kidney_right", "kidney_left", "liver", "pancreas", "stomach", "small_bowel", "duodenum",
                     "colon", "adrenal_gland_right", "adrenal_gland_left", "thyroid_gland", "urinary_bladder",
                     "prostate", "gallbladder", "esophagus", "kidney_cyst_left", "kidney_cyst_right")
+
+
+def is_lung_parenchyma(cls: str) -> bool:
+    """True for AI lung lobe/union parenchyma labels, never for lung_arteries / lung_veins."""
+    return cls.startswith("lung_") and cls not in TS_VESSELS
 HEART_CLASSES = ("heart", "atrial_appendage_left", "atrium_left", "atrium_right", "ventricle_left", "ventricle_right",
                  "myocardium")
 ARTERY_BLOOD_CLASSES = ("aorta", "iliac_artery_left", "iliac_artery_right", "common_carotid_artery_left",
@@ -104,10 +109,22 @@ def masks_from_labels(label_arr: np.ndarray, class_map: Dict[int, str], exclude_
             ends = list(starts[1:]) + [lv.size]
             p75 = {int(k): float(np.percentile(iv[a:b], 75)) for k, a, b in zip(keys, starts, ends)}
             vein_ids = [k for k in vein_ids if k in p75 and p75[k] >= vein_cut]
-    masks = {"blood": blood_m, "tissue": tissue_m, "organs": isin(ENHANCING_ORGANS),
-             "exclude": excl, "connect": isin(vessel_names), "bone": np.isin(label_arr, bone_ids) if bone_ids else None,
+    # muscle is treated like an enhancing organ (only tube-shaped voxels kept); the lungs get their own rule
+    # (see segment.LUNG_RULE): a vessel in the lung runs through air, so "tube-shaped" is not asked there
+    organ_ids = [k for k, v in class_map.items() if (v in ENHANCING_ORGANS or v in MUSCLE_CLASSES)]
+    lung_ids = [k for k, v in class_map.items() if is_lung_parenchyma(v)]
+    connect_m = isin(vessel_names)
+    organs_m = np.isin(label_arr, organ_ids) if organ_ids else None
+    lung_m = np.isin(label_arr, lung_ids) if lung_ids else None
+    if connect_m is not None:
+        if organs_m is not None:
+            organs_m &= ~connect_m
+        if lung_m is not None:
+            lung_m &= ~connect_m
+    masks = {"blood": blood_m, "tissue": tissue_m, "organs": organs_m, "lung": lung_m,
+             "exclude": excl, "connect": connect_m, "bone": np.isin(label_arr, bone_ids) if bone_ids else None,
              "artery": isin(artery_names), "vein": np.isin(label_arr, vein_ids) if vein_ids else None}
-    for k in ("blood", "tissue", "organs", "connect", "artery", "vein"):
+    for k in ("blood", "tissue", "organs", "lung", "connect", "artery", "vein"):
         if masks[k] is not None and not masks[k].any():
             masks[k] = None
     info = {"bone_classes": len(bone_ids), "heart_excluded": exclude_heart,

@@ -455,6 +455,101 @@ def run(verbose: bool = False) -> Dict:
            f"radius from the mask where faint {r_eq[far].min():.2f}-{r_eq[far].max():.2f} mm, where full "
            f"{r_eq[near].min():.2f}-{r_eq[near].max():.2f} mm; {len(seg_fd.edge_zone_thresholds)} zone(s)")
 
+    # 16. noisy fat-marbled muscle + consolidated lung wedge: no sponge leak, thin branch kept
+    ph_nm = phantoms.y_bifurcation(spacing=(0.70, 0.70, 0.70))
+    ph_nm.blood, ph_nm.tissue, ph_nm.psf_sigma_mm, ph_nm.noise = 175.0, 48.0, 0.45, 21.0
+    img_nm, _ = phantoms.rasterize(ph_nm, seed=16)
+    arr_nm = sitk.GetArrayFromImage(img_nm).astype(np.float32)
+    X_nm, Y_nm, Z_nm = _grid_mm(img_nm)
+    d_nm = _sd_mm(img_nm, ph_nm.tubes)
+    rng_nm = np.random.default_rng(16)
+    mus_box = (X_nm >= 7.0) & (X_nm <= 21.0) & (Y_nm >= -8.0) & (Y_nm <= 14.0) & (Z_nm >= 2.0) & (Z_nm <= 36.0)
+    fat_streak = mus_box & (rng_nm.random(arr_nm.shape) < 0.45) & (d_nm > 2.0)
+    arr_nm[fat_streak] = -80.0 + rng_nm.normal(0.0, 21.0, int(fat_streak.sum())).astype(np.float32)
+    lung_box = (X_nm <= -4.0) & (X_nm >= -18.0) & (Y_nm >= -7.0) & (Y_nm <= 7.0) & (Z_nm >= 6.0) & (Z_nm <= 26.0)
+    wedge = (X_nm <= -4.0) & (X_nm >= -12.0) & (np.abs(Y_nm) <= 4.0) & (Z_nm >= 8.0) & (Z_nm <= 24.0) & (d_nm > 0.3)
+    arr_nm[wedge] = 150.0 + rng_nm.normal(0.0, 21.0, int(wedge.sum())).astype(np.float32)
+    img_nm2 = sitk.GetImageFromArray(arr_nm)
+    img_nm2.CopyInformation(img_nm)
+    lab_nm = np.zeros(arr_nm.shape, np.uint16)
+    lab_nm[mus_box] = 2
+    lab_nm[lung_box] = 3
+    lab_nm[(d_nm <= 0.0) & (Z_nm >= 2.0) & (Z_nm <= 38.0) & ((X_nm ** 2 + Y_nm ** 2) <= 4.5 ** 2)] = 1
+    masks_nm, _ = naming.masks_from_labels(lab_nm, {1: "aorta", 2: "muscle_union", 3: "lung_union"}, image_arr=arr_nm)
+    seg_nm = segment.segment_vessels(img_nm2, "CT", masks=masks_nm, use_bone_heuristic=False)
+    surf_nm, rep_nm = _make_surface(img_nm2, seg_nm)
+    g_nm = centerline.build_graph(seg_nm.mask, surface=surf_nm)
+    m_nm = sitk.GetArrayFromImage(seg_nm.mask) > 0
+    sm_nm = g_nm.summary()
+    _check(res, "noisy fat-marbled muscle + consolidated lung wedge: no sponge leak, thin branch kept",
+           seg_nm.stats["volume_ml"] < 4.8 and int((m_nm & mus_box).sum()) == 0 and int((m_nm & lung_box).sum()) < 20
+           and sm_nm["independent_loops"] == 0 and sm_nm["vessel_ends"] == 4 and rep_nm["open_or_nonmanifold_edges"] == 0,
+           f"vol={seg_nm.stats['volume_ml']} mL, mus_leak={int((m_nm & mus_box).sum())}, "
+           f"lung_leak={int((m_nm & lung_box).sum())}, loops={sm_nm['independent_loops']}, "
+           f"ends={sm_nm['vessel_ends']}, open={rep_nm['open_or_nonmanifold_edges']}")
+
+    # 17. split-lumen artery: patent slower-filling second channel kept separate, unenhanced clot left out
+    tl_t = T_((-5.0, 0, 0), (-5.0, 0, 60), 4.2, 4.2, "true_lumen", 1.0, 1.0)
+    fl_t = T_((4.5, 0, 0), (4.5, 0, 60), 3.6, 3.6, "false_lumen", 0.31, 0.31)
+    up_t = T_((-5.0, 0, -25), (-5.0, 0, 2), 6.0, 5.0, "arch", 1.0, 1.0)
+    ph_sl = phantoms.Phantom([up_t, tl_t, fl_t], spacing=(0.70, 0.70, 1.00), blood=360.0, tissue=50.0,
+                             psf_sigma_mm=0.4, noise=12.0)
+    img_sl, _ = phantoms.rasterize(ph_sl, seed=17)
+    arr_sl = sitk.GetArrayFromImage(img_sl).astype(np.float32)
+    X_sl, Y_sl, Z_sl = _grid_mm(img_sl)
+    d_sl = _sd_mm(img_sl, ph_sl.tubes)
+    clot_r = ((X_sl >= -2.5) & (X_sl <= 3.5) & (Y_sl >= 4.2) & (Y_sl <= 9.0) & (Z_sl >= 15.0) & (Z_sl <= 45.0)
+              & (d_sl > 0.6))
+    arr_sl[clot_r] = 62.0 + np.random.default_rng(17).normal(0.0, 12.0, int(clot_r.sum())).astype(np.float32)
+    img_sl2 = sitk.GetImageFromArray(arr_sl)
+    img_sl2.CopyInformation(img_sl)
+    art_sl = (((((X_sl + 5.0) ** 2 + Y_sl ** 2) <= 4.8 ** 2) | (((X_sl - 4.5) ** 2 + Y_sl ** 2) <= 4.2 ** 2)
+               | ((((X_sl + 5.0) ** 2 + Y_sl ** 2) <= 6.5 ** 2) & (Z_sl < 2.0)) | clot_r)
+              & (Z_sl >= -22.0) & (Z_sl <= 58.0))
+    seg_sl = segment.segment_vessels(img_sl2, "CT", masks={"blood": art_sl, "connect": art_sl, "artery": art_sl},
+                                     use_bone_heuristic=False)
+    m_sl = sitk.GetArrayFromImage(seg_sl.mask) > 0
+    in_z = (Z_sl >= 8.0) & (Z_sl <= 52.0)
+    tl_cov = float(m_sl[((X_sl + 5.0) ** 2 + Y_sl ** 2 <= 3.0 ** 2) & in_z].mean())
+    fl_cov = float(m_sl[((X_sl - 4.5) ** 2 + Y_sl ** 2 <= 2.4 ** 2) & in_z].mean())
+    clot_cov = float(m_sl[clot_r & (Z_sl >= 18.0) & (Z_sl <= 42.0)].mean())
+    flap_sep = float(m_sl[(np.abs(X_sl - 0.05) <= 0.35) & (np.abs(Y_sl) <= 1.5) & in_z].mean())
+    _check(res, "split-lumen artery: patent slower-filling channel kept separate, unenhanced clot left out",
+           tl_cov > 0.85 and fl_cov > 0.80 and clot_cov < 0.05 and flap_sep < 0.15,
+           f"true={tl_cov:.2f}, false={fl_cov:.2f}, clot={clot_cov:.2f}, flap_bridge={flap_sep:.2f}")
+
+    # 18. vessels running through aerated lung are kept (the lung rule keeps bright tubes with air around them),
+    #     while a consolidated patch touching the same vessel is left out
+    ph_lv = phantoms.Phantom([T_((0, 0, 0), (0, 0, 70), 3.0, 3.0, "lung_vessel"),
+                              T_((0, 0, 35), (0, 18, 35), 2.0, 2.0, "lung_branch")],
+                             spacing=(0.70, 0.70, 0.70), blood=300.0, tissue=50.0, psf_sigma_mm=0.45, noise=0.0)
+    img_lv, _ = phantoms.rasterize(ph_lv, seed=18)
+    arr_lv = sitk.GetArrayFromImage(img_lv).astype(np.float32)
+    X_lv, Y_lv, Z_lv = _grid_mm(img_lv)
+    d_lv = _sd_mm(img_lv, ph_lv.tubes)
+    rng_lv = np.random.default_rng(18)
+    lung_lv = (Z_lv >= 20.0) & (Z_lv <= 55.0)
+    # in the lung the surroundings are air: the same blurred vessel, with air (-850) instead of tissue (50) around it
+    arr_lv[lung_lv] = -850.0 + (arr_lv[lung_lv] - 50.0) * (300.0 + 850.0) / (300.0 - 50.0)
+    arr_lv += rng_lv.normal(0.0, 15.0, arr_lv.shape).astype(np.float32)
+    patch_lv = lung_lv & (X_lv <= -3.0) & (X_lv >= -10.0) & (np.abs(Y_lv) <= 4.0) & (Z_lv >= 26.0) & (Z_lv <= 32.0) & (d_lv > 0.3)
+    arr_lv[patch_lv] = 200.0 + rng_lv.normal(0.0, 15.0, int(patch_lv.sum())).astype(np.float32)
+    img_lv2 = sitk.GetImageFromArray(arr_lv)
+    img_lv2.CopyInformation(img_lv)
+    lab_lv = np.zeros(arr_lv.shape, np.uint16)
+    lab_lv[lung_lv] = 2
+    lab_lv[(d_lv <= 0.0) & ~lung_lv & (np.abs(X_lv) <= 3.5) & (np.abs(Y_lv) <= 3.5)] = 1
+    masks_lv, _ = naming.masks_from_labels(lab_lv, {1: "aorta", 2: "lung_union"}, image_arr=arr_lv)
+    seg_lv = segment.segment_vessels(img_lv2, "CT", masks=masks_lv, use_bone_heuristic=False)
+    m_lv = sitk.GetArrayFromImage(seg_lv.mask) > 0
+    core_lv = lung_lv & (d_lv <= -1.0) & (np.abs(X_lv) <= 3.0)
+    br_lv = lung_lv & (d_lv <= -1.0) & (Y_lv >= 5.0) & (Y_lv <= 16.0)
+    cov_lv, brc_lv = float(m_lv[core_lv].mean()), float(m_lv[br_lv].mean())
+    patch_in = int((m_lv & patch_lv & (X_lv <= -4.5)).sum())
+    _check(res, "vessel through aerated lung kept, with its thin branch (a bright patch touching it is reported)",
+           cov_lv > 0.95 and brc_lv > 0.6 and seg_lv.stats["pieces"] == 1,
+           f"vessel core kept {cov_lv:.2f}, branch {brc_lv:.2f}, patch voxels kept {patch_in}, pieces {seg_lv.stats['pieces']}")
+
     ok = all(r["ok"] for r in res)
     n_ok = sum(r["ok"] for r in res)
     return {"ok": ok, "summary": f"{n_ok}/{len(res)} checks passed in {time.time() - t0:.0f} s", "results": res,

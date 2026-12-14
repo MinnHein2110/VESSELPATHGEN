@@ -267,7 +267,18 @@ def estimate_intensities(img, arr: np.ndarray, seeds: Optional[List[Sequence[flo
     if tissue_mask is not None and tissue_mask.any():
         er = ndi.binary_erosion(tissue_mask, structure=_ball(1.0 / sp))
         tm = er if er.sum() > 200 else tissue_mask
-        tissue = float(np.median(arr[tm]))
+        tvals = arr[tm]
+        if modality == "CT":
+            hi_t = max(100.0, blood - 2.0 * max(bsd, 10.0)) if blood > 80.0 else 100.0
+            lean = tvals[(tvals > 0.0) & (tvals < hi_t)]
+            if lean.size < 200:
+                lean = tvals[(tvals > -30.0) & (tvals < hi_t)]
+            if lean.size >= 50:
+                tissue = float(np.median(lean))
+                sources["tissue"] = (f"median of {int(lean.size)} non-fat voxels (> 0 HU) inside AI-labelled muscle "
+                                     "(intramuscular fat <= 0 HU ignored)")
+                return blood, bsd, tissue, sources
+        tissue = float(np.median(tvals))
         sources["tissue"] = f"median of {int(tm.sum())} voxels inside AI-labelled muscle"
         return blood, bsd, tissue, sources
     # tissue: a ring 1-3 mm outside the vessel, ignoring fat (CT below -30 HU) and other bright things
@@ -286,6 +297,80 @@ def estimate_intensities(img, arr: np.ndarray, seeds: Optional[List[Sequence[flo
         tissue = float(np.median(vals))
         sources["tissue"] = f"median of {vals.size} non-fat voxels 1-3 mm outside the vessel"
     return blood, bsd, tissue, sources
+
+
+def _estimate_noise_sd(arr: np.ndarray, modality: str, tissue: float, contrast: float, fallback_sd: float) -> float:
+    """High-frequency quantum noise SD from 2-voxel-separated in-plane soft-tissue pairs."""
+    sub = np.asarray(arr[::2, ::2, :], np.float32)
+    if sub.shape[2] < 4:
+        return fallback_sd
+    a0, a2 = sub[:, :, :-2], sub[:, :, 2:]
+    if modality == "CT":
+        lo_t = -10.0
+        hi_t = min(95.0, max(tissue + 45.0, tissue + 0.4 * max(contrast, 40.0)))
+        max_jump = max(60.0, 0.6 * max(contrast, 40.0))
+        min_sd = 1.0
+    else:
+        hw = 0.30 * max(abs(contrast), 1e-3)
+        lo_t, hi_t = tissue - hw, tissue + hw
+        max_jump = 0.6 * max(abs(contrast), 1e-3)
+        min_sd = 1e-4
+    d = np.abs(a2 - a0)
+    ok = (a0 > lo_t) & (a0 < hi_t) & (a2 > lo_t) & (a2 < hi_t) & (d < max_jump)
+    if int(ok.sum()) < 100:
+        return fallback_sd
+    return max(float(np.median(d[ok]) * (1.4826 / np.sqrt(2.0))), min_sd)
+
+
+def _denoised_ge_slabs(arr: np.ndarray, levels: Sequence[float], sp: np.ndarray,
+                       sigma_mm: float = 0.55, slab: int = 64) -> List[np.ndarray]:
+    """Compute boolean masks [sm >= lvl for lvl in levels] using metric slab Gaussian smoothing."""
+    from scipy import ndimage as ndi
+
+    sigma_vox = np.clip(float(sigma_mm) / np.asarray(sp, float), 0.15, 0.85)
+    nz = arr.shape[0]
+    halo = max(2, int(np.ceil(3.0 * sigma_vox[0])))
+    outs = [np.zeros(arr.shape, bool) for _ in levels]
+    for z0 in range(0, nz, slab):
+        z1 = min(nz, z0 + slab)
+        a0, a1 = max(0, z0 - halo), min(nz, z1 + halo)
+        sm = ndi.gaussian_filter(np.asarray(arr[a0:a1], np.float32), sigma=tuple(float(s) for s in sigma_vox))
+        mid = sm[z0 - a0: z0 - a0 + (z1 - z0)]
+        for out, lvl in zip(outs, levels):
+            out[z0:z1] = mid >= float(lvl)
+        del sm, mid
+        heartbeat.tick()
+    return outs
+
+
+def _prune_corner_whiskers(mask: np.ndarray, keep_coords: Sequence[Sequence[int]] = (), slab: int = 64) -> np.ndarray:
+    """Remove 1-voxel dead-end diagonal corner pimples (0 face neighbors and <= 1 26-neighbor) in z-slabs."""
+    from scipy import ndimage as ndi
+
+    nz = mask.shape[0]
+    k6 = np.zeros((3, 3, 3), np.uint8)
+    k6[1, 1, 0] = k6[1, 1, 2] = k6[1, 0, 1] = k6[1, 2, 1] = k6[0, 1, 1] = k6[2, 1, 1] = 1
+    k26 = np.ones((3, 3, 3), np.uint8)
+    k26[1, 1, 1] = 0
+    drop = np.zeros(mask.shape, bool)
+    for z0 in range(0, nz, slab):
+        z1 = min(nz, z0 + slab)
+        a0, a1 = max(0, z0 - 1), min(nz, z1 + 1)
+        blk = mask[a0:a1].astype(np.uint8)
+        m_sub = mask[z0:z1]
+        if not m_sub.any():
+            continue
+        sl_mid = slice(z0 - a0, z0 - a0 + (z1 - z0))
+        nb6 = ndi.convolve(blk, k6, mode="constant", cval=0)[sl_mid]
+        nb26 = ndi.convolve(blk, k26, mode="constant", cval=0)[sl_mid]
+        drop[z0:z1] = m_sub & (nb6 == 0) & (nb26 <= 1)
+        del blk, nb6, nb26
+        heartbeat.tick()
+    if drop.any():
+        for c in keep_coords:
+            drop[int(c[0]), int(c[1]), int(c[2])] = False
+        mask[drop] = False
+    return mask
 
 
 def vesselness(img, region_mask: Optional[np.ndarray], scales_mm: Sequence[float] = (0.5, 0.75, 1.0, 1.5),
@@ -538,6 +623,147 @@ AV_RULE = ("A contact between an AI-labelled artery and a contrast-filled AI-lab
            "is kept.")
 
 
+LUNG_RULE = ("Inside the lungs (AI lung labels, not the AI-named lung vessels) a bright voxel is kept only if the "
+             "parts of the LUNG that are not bright within about 4 mm of it are mostly air (below -300 HU): vessels in "
+             "the lung run through air, while a bright patch with soft tissue around it is consolidated or collapsed "
+             "lung, not a vessel.  Tissue outside the lung (where a vessel enters it) is not counted, and a voxel with "
+             "too little lung around it to judge is kept.  Tube shape is not asked here, because noise inside a "
+             "bright patch can look tube-shaped and big lung vessels are not tube-shaped at the smallest scales.  "
+             "Limit: a bright patch with aerated lung all round it (e.g. an enhancing nodule) is not recognised.")
+
+
+def _lung_air_rule(arr: np.ndarray, strong: np.ndarray, lung: np.ndarray, sp: np.ndarray,
+                   air_hu: float = -300.0, half_mm: float = 4.0, min_air_share: float = 0.5) -> np.ndarray:
+    """Apply LUNG_RULE to strong (in place, returned): bright voxels inside the lung kept only where the non-bright
+    voxels around them are mostly air.  Works in the box around the bright lung voxels only."""
+    from scipy import ndimage as ndi
+
+    cand = strong & lung
+    zz, yy, xx = np.nonzero(cand)
+    if not zz.size:
+        return strong
+    pad = np.ceil((half_mm + 1.0) / sp).astype(int)
+    lo = np.maximum([zz.min(), yy.min(), xx.min()] - pad, 0)
+    hi = np.minimum([zz.max(), yy.max(), xx.max()] + pad + 1, arr.shape)
+    del zz, yy, xx
+    box = tuple(slice(int(lo[k]), int(hi[k])) for k in range(3))
+    size = tuple(int(v) for v in (2 * np.maximum(np.round(half_mm / sp), 1) + 1))
+    # only what lies INSIDE the lung counts as surroundings: where a vessel enters the lung, the soft tissue of the
+    # chest wall or the lung root next to it says nothing about the lung (and must not cut the vessel there)
+    nb = ~strong[box] & lung[box]
+    f_nb = ndi.uniform_filter(nb.astype(np.float32), size)
+    f_air = ndi.uniform_filter((nb & (arr[box] < air_hu)).astype(np.float32), size)
+    judged = f_nb > 0.02                     # too little lung around it to judge: kept
+    soft = f_air < min_air_share * np.maximum(f_nb, 1e-6)
+    del nb, f_nb, f_air
+    drop = cand[box] & judged & soft
+    strong[box] &= ~drop
+    return strong
+
+
+def _cut_bridges_in_box(sub_m: np.ndarray, sub_a: np.ndarray, sub_v: np.ndarray, sub_arr: np.ndarray,
+                        sp: np.ndarray, thr_ref: float, out: np.ndarray, g0: Sequence[int], img,
+                        cuts: List[Dict], bound_zero: Sequence[tuple], core_bounds: Optional[Sequence[tuple]] = None) -> int:
+    """Watershed-split artery/vein kissing contacts inside one bounding box and write cuts into ``out``."""
+    from scipy import ndimage as ndi
+    from skimage.segmentation import watershed
+
+    if not sub_a.any() or not sub_v.any():
+        return 0
+    st26 = np.ones((3, 3, 3), dtype=bool)
+    markers = np.zeros(sub_m.shape, np.int32)
+    markers[sub_a] = 1
+    markers[sub_v] = 2
+    # Pad scan/component boundaries with background so distances measure to the wall, while internal
+    # sub-box cut faces replicate the mask so vessels crossing the box face are not treated as capped.
+    p_m = np.pad(sub_m, 1, mode="edge")
+    for ax, (b0, b1) in enumerate(bound_zero):
+        if b0:
+            s_ = [slice(None)] * 3
+            s_[ax] = 0
+            p_m[tuple(s_)] = False
+        if b1:
+            s_ = [slice(None)] * 3
+            s_[ax] = -1
+            p_m[tuple(s_)] = False
+    edt = ndi.distance_transform_edt(p_m, sampling=sp)[1:-1, 1:-1, 1:-1]
+    del p_m
+    w = np.clip((sub_arr - 0.8 * thr_ref) / max(abs(thr_ref), 1e-3), 0.1, 2.0)
+    elev = edt * w
+    del w
+    np.negative(elev, out=elev)
+    ws = watershed(elev, markers, mask=sub_m)
+    del elev, markers
+    w1, w2 = (ws == 1), (ws == 2)
+    seam = w2 & ndi.binary_dilation(w1, structure=st26)
+    if not seam.any():
+        return 0
+    grp, _ = ndi.label(ndi.binary_dilation(seam, structure=st26, iterations=2) & sub_m, structure=st26)
+    glab = np.where(seam, grp, 0)
+    reach = np.maximum(3, np.ceil(8.0 / sp)).astype(int)
+    cut_vox = 0
+    for gid, gsl in enumerate(ndi.find_objects(glab), start=1):
+        if gsl is None:
+            continue
+        heartbeat.tick()
+        box = tuple(slice(max(0, q.start - reach[k]), min(sub_m.shape[k], q.stop + reach[k])) for k, q in enumerate(gsl))
+        p = glab[box] == gid
+        if core_bounds is not None:
+            ctr = np.argwhere(p).mean(0) + [box[k].start for k in range(3)]
+            if not all(core_bounds[k][0] <= ctr[k] < core_bounds[k][1] for k in range(3)):
+                continue
+        c_b, e_b, i_b, w1b, w2b = sub_m[box], edt[box], sub_arr[box], w1[box], w2[box]
+        boundary = (w1b & ndi.binary_dilation(w2b, structure=st26)) | (w2b & ndi.binary_dilation(w1b, structure=st26))
+        near = ndi.binary_dilation(p, structure=st26, iterations=4) & c_b & ~boundary
+        side_a, side_v = near & w1b, near & w2b
+        if side_a.sum() < 3 or side_v.sum() < 3 or not (w1b & c_b).any() or not (w2b & c_b).any():
+            continue
+        r_neck = float(e_b[p].max())
+        r_a, r_v = float(e_b[w1b & c_b].max()), float(e_b[w2b & c_b].max())
+        ratio = r_neck / max(min(r_a, r_v), 1e-6)
+        neck = p | (w1b & ndi.binary_dilation(p, structure=st26))
+        i_neck = float(np.median(i_b[neck]))
+        i_side = min(float(np.median(i_b[side_a])), float(np.median(i_b[side_v])))
+        dip = (i_side - i_neck) / max(i_side - thr_ref, 1.0)
+        if not (dip >= 0.3 and ratio <= 0.85):
+            continue
+        g0_box = [int(g0[k]) + box[k].start for k in range(3)]
+        gsl2 = tuple(slice(g0_box[k], g0_box[k] + p.shape[k]) for k in range(3))
+        p_new = p & out[gsl2]
+        if not p_new.any():
+            continue
+        out[gsl2][p_new] = False
+        n_p = int(p_new.sum())
+        cut_vox += n_p
+        kji = np.argwhere(p_new).mean(0) + g0_box
+        lps = ([round(float(v), 2) for v in img.TransformContinuousIndexToPhysicalPoint(
+            [float(kji[2]), float(kji[1]), float(kji[0])])] if img is not None else None)
+        cuts.append({"lps": lps, "voxels": n_p, "neck_radius_mm": round(r_neck, 2),
+                     "artery_radius_mm": round(r_a, 2), "vein_radius_mm": round(r_v, 2),
+                     "neck_to_vessel_ratio": round(ratio, 2), "neck_darker_by": round(dip, 2)})
+    return cut_vox
+
+
+def _coarse_or(arr_b: np.ndarray, blk: np.ndarray) -> np.ndarray:
+    """Max-pool a 3D boolean array by integer strides ``blk`` = (bz, by, bx)."""
+    s = np.array(arr_b.shape)
+    rem = (-s) % blk
+    if rem.any():
+        arr_b = np.pad(arr_b, [(0, int(r)) for r in rem], mode="constant", constant_values=False)
+    ns = np.array(arr_b.shape) // blk
+    return arr_b.reshape(int(ns[0]), int(blk[0]), int(ns[1]), int(blk[1]), int(ns[2]), int(blk[2])).any(axis=(1, 3, 5))
+
+
+def _free_gb() -> float:
+    """Free memory in GB (assume 4 GB when it cannot be read)."""
+    try:
+        from .aipieces import free_memory_gb
+        f = free_memory_gb()
+        return float(f) if f else 4.0
+    except Exception:  # noqa: BLE001
+        return 4.0
+
+
 def _cut_artery_vein_bridges(mask: np.ndarray, arr: np.ndarray, sp: np.ndarray, thr: float,
                              low_thr: Optional[float], artery_mask: Optional[np.ndarray],
                              vein_mask: Optional[np.ndarray], img=None):
@@ -545,7 +771,6 @@ def _cut_artery_vein_bridges(mask: np.ndarray, arr: np.ndarray, sp: np.ndarray, 
     darker partial-volume bridge (see AV_RULE).  Returns (mask, cut_voxels, cuts) - every cut with its place, so it
     can be checked; nothing is cut where the AI labels do not say artery on one side and vein on the other."""
     from scipy import ndimage as ndi
-    from skimage.segmentation import watershed
 
     cuts: List[Dict] = []
     if artery_mask is None or vein_mask is None:
@@ -571,61 +796,51 @@ def _cut_artery_vein_bridges(mask: np.ndarray, arr: np.ndarray, sp: np.ndarray, 
     for cid in both:
         heartbeat.tick()
         sl = objs[cid - 1]
-        comp = lab[sl] == cid
-        markers = np.zeros(comp.shape, np.int32)
-        markers[a_seed[sl] & comp] = 1
-        markers[v_seed[sl] & comp] = 2
-        # background all round, so the distance is measured to the vessel wall and never to the edge of the box
-        edt = ndi.distance_transform_edt(np.pad(comp, 1), sampling=sp)[1:-1, 1:-1, 1:-1]
-        a_loc = arr[sl]
-        w = np.clip((a_loc - 0.8 * thr_ref) / max(abs(thr_ref), 1e-3), 0.1, 2.0)
-        elev = edt * w                      # the same numbers as -(edt * w), with one box-sized copy fewer
-        del w
-        np.negative(elev, out=elev)
-        ws = watershed(elev, markers, mask=comp)
-        del elev, markers
-        w1, w2 = (ws == 1), (ws == 2)
-        seam = w2 & ndi.binary_dilation(w1, structure=st26)      # vein-side layer touching the artery side
-        if not seam.any():
+        comp_shape = tuple(q.stop - q.start for q in sl)
+        # The whole box at once is the exact rule; local boxes around the artery-vein contacts give nearly the same
+        # cuts with a fraction of the memory (a small contact can come out differently).  So: whole box whenever it
+        # fits in memory (about 60 bytes a voxel, at most 40% of the free memory), local boxes only when it would not.
+        box_gb = 60.0 * float(np.prod(comp_shape)) / 1e9
+        if box_gb <= 0.4 * _free_gb():
+            comp = lab[sl] == cid
+            cut_vox += _cut_bridges_in_box(
+                comp, a_seed[sl] & comp, v_seed[sl] & comp, arr[sl], sp, thr_ref, out,
+                (sl[0].start, sl[1].start, sl[2].start), img, cuts, ((True, True),) * 3)
             continue
-        # one contact = seam patches within 2 voxels of each other (judged together, never patch by patch)
-        grp, _ = ndi.label(ndi.binary_dilation(seam, structure=st26, iterations=2) & comp, structure=st26)
-        glab = np.where(seam, grp, 0)
-        reach = np.maximum(3, np.ceil(8.0 / sp)).astype(int)    # +-8 mm around a contact to size both vessels
-        for gid, gsl in enumerate(ndi.find_objects(glab), start=1):
-            if gsl is None:
+        # Large tree: locate artery-vein proximity zones on a ~2 mm coarse grid, then solve watershed only in local +-12 mm boxes
+        comp = lab[sl] == cid
+        blk = np.maximum(1, np.floor(2.0 / sp).astype(int))
+        a_c = _coarse_or(a_seed[sl] & comp, blk)
+        v_c = _coarse_or(v_seed[sl] & comp, blk)
+        m_c = _coarse_or(comp, blk)
+        del comp
+        iters = max(3, int(np.ceil(12.0 / float(np.min(sp * blk)))))
+        zone_c = ndi.binary_dilation(a_c, structure=st26, iterations=iters) & ndi.binary_dilation(
+            v_c, structure=st26, iterations=iters) & m_c
+        del a_c, v_c, m_c
+        if not zone_c.any():
+            continue
+        zone_c = ndi.binary_dilation(zone_c, structure=st26, iterations=2)
+        zlab, _ = ndi.label(zone_c, structure=st26)
+        del zone_c
+        pad = np.ceil(12.0 / sp).astype(int)
+        for zsl in ndi.find_objects(zlab):
+            if zsl is None:
                 continue
-            heartbeat.tick()
-            box = tuple(slice(max(0, q.start - reach[k]), min(comp.shape[k], q.stop + reach[k])) for k, q in enumerate(gsl))
-            p = glab[box] == gid
-            c_b, e_b, i_b, w1b, w2b = comp[box], edt[box], a_loc[box], w1[box], w2[box]
-            boundary = (w1b & ndi.binary_dilation(w2b, structure=st26)) | (w2b & ndi.binary_dilation(w1b, structure=st26))
-            near = ndi.binary_dilation(p, structure=st26, iterations=4) & c_b & ~boundary
-            side_a, side_v = near & w1b, near & w2b
-            if side_a.sum() < 3 or side_v.sum() < 3 or not (w1b & c_b).any() or not (w2b & c_b).any():
-                continue                                  # cannot judge the contact - keep it
-            r_neck = float(e_b[p].max())
-            r_a, r_v = float(e_b[w1b & c_b].max()), float(e_b[w2b & c_b].max())
-            ratio = r_neck / max(min(r_a, r_v), 1e-6)
-            neck = p | (w1b & ndi.binary_dilation(p, structure=st26))
-            i_neck = float(np.median(i_b[neck]))
-            i_side = min(float(np.median(i_b[side_a])), float(np.median(i_b[side_v])))
-            dip = (i_side - i_neck) / max(i_side - thr_ref, 1.0)
-            if not (dip >= 0.3 and ratio <= 0.85):
-                continue
-            g0 = [sl[k].start + box[k].start for k in range(3)]
-            gsl2 = tuple(slice(g0[k], g0[k] + p.shape[k]) for k in range(3))
-            out[gsl2][p] = False
-            n_p = int(p.sum())
-            cut_vox += n_p
-            kji = np.argwhere(p).mean(0) + g0
-            lps = ([round(float(v), 2) for v in img.TransformContinuousIndexToPhysicalPoint(
-                [float(kji[2]), float(kji[1]), float(kji[0])])] if img is not None else None)
-            cuts.append({"lps": lps, "voxels": n_p, "neck_radius_mm": round(r_neck, 2),
-                         "artery_radius_mm": round(r_a, 2), "vein_radius_mm": round(r_v, 2),
-                         "neck_to_vessel_ratio": round(ratio, 2), "neck_darker_by": round(dip, 2)})
-        del grp, glab
-        del edt, ws, w1, w2, seam
+            c0 = [zsl[k].start * int(blk[k]) for k in range(3)]
+            c1 = [min(comp_shape[k], zsl[k].stop * int(blk[k])) for k in range(3)]
+            b0 = [max(0, c0[k] - int(pad[k])) for k in range(3)]
+            b1 = [min(comp_shape[k], c1[k] + int(pad[k])) for k in range(3)]
+            lsl = tuple(slice(b0[k], b1[k]) for k in range(3))
+            gsl = tuple(slice(sl[k].start + b0[k], sl[k].start + b1[k]) for k in range(3))
+            sub_m = lab[gsl] == cid
+            bound_z = tuple((b0[k] == 0, b1[k] == comp_shape[k]) for k in range(3))
+            core_b = tuple((c0[k] - b0[k], c1[k] - b0[k]) for k in range(3))
+            cut_vox += _cut_bridges_in_box(
+                sub_m, a_seed[gsl] & sub_m, v_seed[gsl] & sub_m, arr[gsl], sp, thr_ref, out,
+                (gsl[0].start, gsl[1].start, gsl[2].start), img, cuts, bound_z, core_b)
+            del sub_m
+        del zlab
     return out, cut_vox, cuts
 
 
@@ -757,8 +972,8 @@ FADING_RULE = ("Where the contrast dye is fainter in part of the main arteries (
 
 
 def _fading_zones(arr, sp, art, excl, organs, veins, tissue: float, blood: float, thr: float, contrast: float,
-                  min_contrast: float, slab_mm: float = 15.0, max_zones: int = 250):
-    """Zones of the main arteries where the dye is fainter (see FADING_RULE).
+                  min_contrast: float, slab_mm: float = 15.0, max_zones: int = 250, noise_sd: float = 0.0):
+    """Zones of the main arteries where the dye is fainter or split into a dimmer patent channel (see FADING_RULE).
     Returns (zones uint8 array or None, {zone: edge threshold}, list of plain records)."""
     from scipy import ndimage as ndi
 
@@ -777,7 +992,12 @@ def _fading_zones(arr, sp, art, excl, organs, veins, tissue: float, blood: float
     table: Dict[int, float] = {}
     recs: List[Dict] = []
     grow = _ball(2.0 / sp)
+    blur_halo = _ball(1.5 / sp)
+    split_grow = _ball(3.0 / sp)
+    st6 = ndi.generate_binary_structure(3, 1)
     st26 = np.ones((3, 3, 3), bool)
+    sigma_vox = tuple(float(s) for s in np.clip(0.55 / np.asarray(sp, float), 0.15, 0.85))
+    min_split_vox = max(25, int(round(120.0 / float(np.prod(sp)))))
     step = max(1, int(round(slab_mm / sp[0])))
     for z0 in range(0, A.shape[0], step):
         z1 = min(z0 + step, A.shape[0])
@@ -815,6 +1035,46 @@ def _fading_zones(arr, sp, art, excl, organs, veins, tissue: float, blood: float
             zs[reg & (zs == 0)] = k
             table[k] = float(t)
             recs.append({"slice": z_mid, "blood": round(local, 1), "edge": round(t, 1), "used": True})
+        # Split-channel pass: a dimmer patent lumen (e.g. dissection false lumen) sharing a slab with a bright channel
+        bright_s = A[z0:z1] & (a_s >= thr)
+        if bright_s.any() and len(table) < max_zones:
+            away = cs & ~ndi.binary_dilation(bright_s, structure=blur_halo)
+            if int(away.sum()) >= 25:
+                sm_s = ndi.gaussian_filter(np.asarray(a_s, np.float32), sigma=sigma_vox)
+                req_c = max(min_contrast, 3.5 * noise_sd)
+                dim_core = away & (sm_s >= tissue + req_c) & (sm_s < thr - 0.08 * contrast)
+                dl, dn = ndi.label(dim_core, structure=st26)
+                if dn:
+                    bright_wall = ndi.binary_dilation(bright_s, structure=st6)
+                    for j_ in range(1, dn + 1):
+                        dcomp = dl == j_
+                        if int(dcomp.sum()) < min_split_vox:
+                            continue
+                        local = float(np.percentile(a_s[dcomp], 75))
+                        if local > blood - 0.15 * contrast:
+                            continue
+                        z_mid = int(lo[0]) + (z0 + z1) // 2
+                        if local - tissue < max(min_contrast, 4.0 * noise_sd):
+                            recs.append({"slice": z_mid, "blood": round(local, 1), "used": False,
+                                         "why": "hardly brighter than tissue: dye too faint, or clot"})
+                            continue
+                        if len(table) >= max_zones:
+                            break
+                        t = max(tissue + 0.5 * (local - tissue), tissue + 2.5 * noise_sd)
+                        reg = ndi.binary_dilation(dcomp, structure=split_grow) & A[z0:z1] & ~bright_wall
+                        reg &= ~excl[box][z0:z1]
+                        if organs is not None:
+                            reg &= ~organs[box][z0:z1]
+                        if veins is not None:
+                            reg &= ~veins[box][z0:z1]
+                        if not reg.any():
+                            continue
+                        k = len(table) + 1
+                        zs = zones[z0:z1]
+                        zs[reg & (zs == 0)] = k
+                        table[k] = float(t)
+                        recs.append({"slice": z_mid, "blood": round(local, 1), "edge": round(t, 1),
+                                     "used": True, "kind": "split_channel"})
     if not table:
         return None, {}, recs
     full = np.zeros(arr.shape, np.uint8)
@@ -872,8 +1132,10 @@ def segment_vessels(img, modality: str = "CT", seeds: Optional[List[Sequence[flo
     thr = tissue + 0.5 * contrast
     sources["threshold"] = (f"half-way between blood ({blood:.0f}) and tissue ({tissue:.0f}) = {thr:.0f}"
                             + (" HU" if modality == "CT" else ""))
+    noise_sd = _estimate_noise_sd(arr, modality, tissue, contrast, max(bsd, 5.0 if modality == "CT" else 1e-3))
+    sources["image_noise"] = (f"{noise_sd:.1f}" + (" HU" if modality == "CT" else "")
+                              + " (from neighbouring soft-tissue voxels)")
 
-    strong = arr >= thr
     excl = np.zeros(arr.shape, bool)
     if masks.get("exclude") is not None:
         excl |= masks["exclude"]
@@ -891,12 +1153,18 @@ def segment_vessels(img, modality: str = "CT", seeds: Optional[List[Sequence[flo
         sources["exclusion"] = "bone removed by an intensity rule (no AI labels): less reliable next to bone"
         warnings.append("No AI bone labels were used. Vessels running right next to bone (e.g. vertebral arteries, "
                         "skull base) may be cut or still touch bone. Run the AI labelling step for better results.")
-    strong &= ~excl
+
+    thin_floor = min(thr, tissue + 2.5 * noise_sd)
+    sm_ge_thr, sm_ge_thin = _denoised_ge_slabs(arr, (thr, thin_floor), sp)
 
     organs = masks.get("organs")
-    need_v = detail == "max" or organs is not None
+    need_v = (detail == "max") or (organs is not None) or (contrast < 7.0 * noise_sd)
     V = None
-    zz, yy, xx = np.nonzero(strong)
+    seed_box = sm_ge_thr & ~excl
+    if not seed_box.any():
+        seed_box = (arr >= thr) & ~excl
+    zz, yy, xx = np.nonzero(seed_box)
+    del seed_box
     if need_v and zz.size:
         pad = np.ceil(20.0 / sp).astype(int)
         lo = np.maximum([zz.min(), yy.min(), xx.min()] - pad, 0)
@@ -908,10 +1176,13 @@ def segment_vessels(img, modality: str = "CT", seeds: Optional[List[Sequence[flo
         V = np.zeros(arr.shape, np.float32)
         clamp_hi = (blood + 3.0 * max(bsd, 10.0)) if modality == "CT" else None
         V[sl] = vesselness(sub, None, progress=say, clamp_max=clamp_hi)
+    strong = sm_ge_thr & ~excl
+    if V is not None:
+        strong |= (arr >= thr) & (V >= 0.12) & sm_ge_thin & ~excl
     if organs is not None and V is not None:
         before = int((strong & organs).sum())
         strong &= ~organs | (V >= 0.15)
-        sources["organs"] = (f"inside organs whose tissue lights up (kidneys, spleen, liver, bowel...): only clearly "
+        sources["organs"] = (f"inside enhancing organs, skeletal muscle and lung parenchyma: only clearly "
                              f"tube-shaped voxels kept ({int((strong & organs).sum())} of {before})")
 
     zones, zone_thr = None, {}
@@ -919,16 +1190,25 @@ def segment_vessels(img, modality: str = "CT", seeds: Optional[List[Sequence[flo
         say("checking for parts of the arteries where the dye is fainter")
         min_c = NO_CONTRAST_HU if modality == "CT" else 0.25 * contrast
         zones, zone_thr, fade_recs = _fading_zones(arr, sp, masks["blood"], excl, organs, masks.get("vein"), tissue,
-                                                   blood, thr, contrast, min_c)
+                                                   blood, thr, contrast, min_c, noise_sd=noise_sd)
         if zones is not None:
             lut = np.full(max(zone_thr) + 1, np.inf, np.float32)
             for k_, t_ in zone_thr.items():
                 lut[k_] = t_
             zi = np.nonzero(zones)
-            add = arr[zi] >= lut[zones[zi]]
+            zlo = np.maximum(np.array([zi[0].min(), zi[1].min(), zi[2].min()]) - 2, 0)
+            zhi = np.minimum(np.array([zi[0].max(), zi[1].max(), zi[2].max()]) + 3, arr.shape)
+            del zi
+            zbox = tuple(slice(int(zlo[k]), int(zhi[k])) for k in range(3))
+            # the edge test uses the scan itself (no extra smoothing): smoothing would lift the thin dark wall
+            # between two channels (e.g. the flap of a dissection) above the edge and merge the channels
+            zsub = zones[zbox]
+            add_z = (zsub > 0) & (arr[zbox] >= lut[zsub]) & ~excl[zbox]
+            if organs is not None:
+                add_z &= ~organs[zbox]
             before = int(strong.sum())
-            strong[tuple(c_[add] for c_ in zi)] = True
-            del zi, add
+            strong[zbox] |= add_z
+            del zsub, add_z
             used = [r_ for r_ in fade_recs if r_["used"]]
             sources["fainter_dye"] = (
                 f"{len(used)} part(s) of the main arteries have fainter dye (blood "
@@ -948,10 +1228,11 @@ def segment_vessels(img, modality: str = "CT", seeds: Optional[List[Sequence[flo
     low = None
     if detail == "max" and V is not None:
         low = tissue + 0.4 * contrast
-        sources["low_threshold"] = (f"thin vessels: {low:.0f} (40% of the way from tissue to blood), accepted only "
-                                    "where tube-shaped, branching off the main vessels and reaching 2+ voxels away")
+        low_eff = min(thr, max(low, tissue + 2.5 * noise_sd))
+        sources["low_threshold"] = (f"thin vessels: {low_eff:.0f} (40% of the way from tissue to blood, >= 2.5x noise), "
+                                    "accepted only where tube-shaped, branching off the main vessels and reaching 2+ voxels away")
         say("finding thin vessels")
-        weak = (arr >= low) & (V >= 0.12) & ~strong & ~excl
+        weak = (arr >= low_eff) & sm_ge_thin & (V >= 0.12) & ~strong & ~excl
         if organs is not None:
             weak &= ~organs
         # "touches the main vessels" = some voxel within 1.75 voxels of them, "reaches 2+ voxels away" = some voxel
@@ -972,13 +1253,13 @@ def segment_vessels(img, modality: str = "CT", seeds: Optional[List[Sequence[flo
             del add, touch, reach
         del weak, near1, wl                 # (whole-scan arrays: freed before the memory-heavy steps below)
         sources["thin_vessels"] = f"{added} voxels added as thin vessels branching off the main vessels"
+    del sm_ge_thr, sm_ge_thin
     traced_pieces: List[Dict] = []
     faint_zyx = np.zeros((0, 3), np.int32)
     if detail == "max" and V is not None and trace_faint:
         say("following faint vessel ends (judged against their own surroundings)")
         strong, traced_pieces, traced_vox = _trace_faint(arr, V, strong, excl, organs, masks.get("vein"), sp, img, tissue,
-                                                         contrast, max(bsd, 5.0 if modality == "CT" else 1e-3),
-                                                         modality)
+                                                         contrast, noise_sd, modality)
         faint_zyx = traced_pieces[0].pop("_voxels_zyx") if traced_pieces else np.zeros((0, 3), np.int32)
         sources["faint_tracing"] = (f"{len(traced_pieces)} faint vessel continuation(s) added ({traced_vox} voxels). "
                                     + FAINT_RULE)
@@ -990,7 +1271,16 @@ def segment_vessels(img, modality: str = "CT", seeds: Optional[List[Sequence[flo
         sources["faint_tracing"] = "switched off"
 
     V = None                                # vesselness is not needed below: free it (whole scan, 4 bytes a voxel)
+    lung = masks.get("lung")
+    if lung is not None and modality == "CT" and (strong & lung).any():
+        say("checking bright spots inside the lungs (vessels there run through air)")
+        before = int((strong & lung).sum())
+        strong = _lung_air_rule(arr, strong, lung, sp)
+        sources["lungs"] = f"{int((strong & lung).sum())} of {before} bright voxels inside the lungs kept. " + LUNG_RULE
     say("cleaning up")
+    seed_zyx = [np.clip(np.round(_phys_to_index(img, s_)).astype(int), 0, np.array(arr.shape) - 1)
+                for s_ in (seeds or [])]
+    strong = _prune_corner_whiskers(strong, seed_zyx)
     strong = ndi.binary_fill_holes(strong)  # enclosed cavities only (e.g. a calcium spot inside the lumen)
     av_cuts: List[Dict] = []
     if separate_artery_vein and masks.get("artery") is not None and masks.get("vein") is not None:
