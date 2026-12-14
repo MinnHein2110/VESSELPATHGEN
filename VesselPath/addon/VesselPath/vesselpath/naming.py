@@ -259,15 +259,27 @@ def assign_ids(g: VesselGraph):
             for j in range(i + 1, len(inc)):
                 G.add_edge(inc[i], inc[j])
     named = [e.id for e in g.edges.values() if e.name and e.name_source in ("AI label", "user", "anatomy rule")]
+    closest: Dict[int, tuple] = {}
+    if named:
+        frontier = sorted(n for n in named if n in G)
+        for n in frontier:
+            closest[n] = (0, n)
+        for depth in range(1, 51):
+            if not frontier:
+                break
+            nxt = []
+            for u in frontier:
+                src = closest[u][1]
+                for w in G.neighbors(u):
+                    if w not in closest:
+                        closest[w] = (depth, src)
+                        nxt.append(w)
+            nxt.sort(key=lambda w: closest[w][1])
+            frontier = nxt
     for e in g.edges.values():
         if e.name and e.name_source in ("AI label", "user", "anatomy rule"):
             continue
-        near, best = None, None
-        if named and e.id in G:
-            lengths = nx.single_source_shortest_path_length(G, e.id, cutoff=50)
-            cands = [(lengths[n], n) for n in named if n in lengths]
-            if cands:
-                best, near = min(cands)
+        best, near = closest.get(e.id, (None, None))
         d = 2 * float(np.median(e.radius))
         if near is not None:
             e.name = f"branch #{e.id} (d {d:.1f} mm, {best} segment(s) from {g.edges[near].name})"

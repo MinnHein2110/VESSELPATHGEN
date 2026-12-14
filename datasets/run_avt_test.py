@@ -8,7 +8,7 @@
   - the laptop is kept awake while this runs (the screen may still turn off)
 
 Usage (normally via "RUN ACCURACY TEST.bat"):
-    PythonSlicer run_avt_test.py [--only D18 K9 ...] [--retry-failed] [--max-hours-per-case 4]
+    PythonSlicer run_avt_test.py [--only D18 K9 ...] [--retry-failed] [--max-hours-per-case H (default: no limit)]
 """
 import argparse
 import csv
@@ -325,7 +325,8 @@ def main():
     ap.add_argument("--python", default=os.environ.get("VP_PYTHON") or sys.executable)
     ap.add_argument("--only", nargs="*", help="case names to run, e.g. D18 K9")
     ap.add_argument("--retry-failed", action="store_true")
-    ap.add_argument("--max-hours-per-case", type=float, default=4.0)
+    ap.add_argument("--max-hours-per-case", type=float, default=0.0,
+                    help="stop a case that runs longer than this (0 = no limit, the default)")
     ap.add_argument("--summary-only", action="store_true")
     ap.add_argument("--ai", choices=["normal", "fast", "off"], default="normal",
                     help="AI labels as in the app (default normal, falls back to fast like the app)")
@@ -432,7 +433,7 @@ def main():
                        "--engine", a.engine, "--ai", a.ai] + (["--reuse-ai", reuse] if reuse else [])
                 p = subprocess.Popen(cmd, stdout=log, stderr=subprocess.STDOUT, start_new_session=(os.name != "nt"))
                 try:
-                    code = p.wait(timeout=a.max_hours_per_case * 3600)
+                    code = p.wait(timeout=a.max_hours_per_case * 3600 if a.max_hours_per_case > 0 else None)
                 except subprocess.TimeoutExpired:
                     code = "timeout"
                     kill_tree(p)
